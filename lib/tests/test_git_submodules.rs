@@ -393,3 +393,160 @@ fn test_phase2_bottom_up_lazy_merkle_snapshot_across_four_levels() -> TestResult
 
     Ok(())
 }
+
+#[test]
+fn test_phase3_recursive_three_way_content_merge_and_conflict_preservation() -> TestResult {
+    let (tmp, origins, initial_commits) = create_n_level_git_hierarchy(3);
+    let settings = testutils::user_settings();
+
+    let wc_dir = tmp.path().join("wc_phase3");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            origins[0].to_str().unwrap(),
+            wc_dir.to_str().unwrap(),
+        ],
+    );
+    let (mut ws, repo) = Workspace::init_external_git(
+        &settings,
+        &wc_dir,
+        jj_core::ref_name::WorkspaceName::DEFAULT,
+        &wc_dir.join(".git"),
+    )
+    .block_on()?;
+    let mut tx = repo.start_transaction();
+    jj_lib::git::import_refs(
+        tx.repo_mut(),
+        &jj_lib::git::GitImportOptions {
+            abandon_unreachable_commits: false,
+            record_synthetic_predecessors: false,
+            remote_auto_track_bookmarks: std::collections::HashMap::new(),
+        },
+    )
+    .block_on()?;
+    let repo = tx.commit("import").block_on()?;
+
+    let base_commit = repo
+        .store()
+        .get_commit(&jj_core::backend::CommitId::try_from_hex(&initial_commits[0]).unwrap())?;
+    ws.check_out(repo.op_id().clone(), None, &base_commit)
+        .block_on()?;
+
+    // Branch A: add `alpha.txt` at depth 3 (`sub_L1/sub_L2/sub_L3`)
+    let l3_dir = wc_dir.join("nested/sub_L1/nested/sub_L2/nested/sub_L3");
+    fs::write(l3_dir.join("alpha.txt"), "from-branch-A\n")?;
+    let (tree_a, changed_a) = jj_lib::git_submodules::snapshot_working_copy_submodules(
+        repo.store(),
+        ws.workspace_root(),
+        &base_commit.tree(),
+    )
+    .block_on()?;
+    assert!(changed_a);
+    let mut tx = repo.start_transaction();
+    let commit_a = tx
+        .repo_mut()
+        .new_commit(vec![base_commit.id().clone()], tree_a)
+        .set_description("branch A deep edit")
+        .write()
+        .block_on()?;
+    let repo = tx.commit("commit A").block_on()?;
+
+    // Reset back to base_commit, then create Branch B: add disjoint `beta.txt` at depth 3
+    ws.check_out(repo.op_id().clone(), None, &base_commit)
+        .block_on()?;
+    assert!(!l3_dir.join("alpha.txt").exists());
+    fs::write(l3_dir.join("beta.txt"), "from-branch-B\n")?;
+    let (tree_b, changed_b) = jj_lib::git_submodules::snapshot_working_copy_submodules(
+        repo.store(),
+        ws.workspace_root(),
+        &base_commit.tree(),
+    )
+    .block_on()?;
+    assert!(changed_b);
+    let mut tx = repo.start_transaction();
+    let commit_b = tx
+        .repo_mut()
+        .new_commit(vec![base_commit.id().clone()], tree_b)
+        .set_description("branch B deep edit")
+        .write()
+        .block_on()?;
+    let repo = tx.commit("commit B").block_on()?;
+
+    // 1. Disjoint edits at depth 3 MUST auto-merge cleanly via `jj_lib::rewrite::merge_commit_trees`!
+    let merged_clean =
+        jj_lib::rewrite::merge_commit_trees(repo.as_ref(), &[commit_a.clone(), commit_b])
+            .block_on()?;
+    assert!(
+        !merged_clean.has_conflict(),
+        "disjoint edits at depth 3 must resolve cleanly without gitlink conflict"
+    );
+
+    let mut tx = repo.start_transaction();
+    let merged_commit = tx
+        .repo_mut()
+        .new_commit(vec![commit_a.id().clone()], merged_clean)
+        .set_description("merged A+B")
+        .write()
+        .block_on()?;
+    let repo = tx.commit("write merged").block_on()?;
+
+    ws.check_out(repo.op_id().clone(), None, &merged_commit)
+        .block_on()?;
+    assert_eq!(
+        fs::read_to_string(l3_dir.join("alpha.txt"))?,
+        "from-branch-A\n"
+    );
+    assert_eq!(
+        fs::read_to_string(l3_dir.join("beta.txt"))?,
+        "from-branch-B\n"
+    );
+
+    // 2. True conflicting edit on the SAME line at depth 3 MUST preserve first-class conflict!
+    ws.check_out(
+        repo.op_id().clone(),
+        Some(&merged_commit.tree()),
+        &base_commit,
+    )
+    .block_on()?;
+    fs::write(l3_dir.join("file_L3.txt"), "conflicting-side-1\n")?;
+    let (tree_c1, _) = jj_lib::git_submodules::snapshot_working_copy_submodules(
+        repo.store(),
+        ws.workspace_root(),
+        &base_commit.tree(),
+    )
+    .block_on()?;
+    let mut tx = repo.start_transaction();
+    let commit_c1 = tx
+        .repo_mut()
+        .new_commit(vec![base_commit.id().clone()], tree_c1)
+        .write()
+        .block_on()?;
+    let repo = tx.commit("c1").block_on()?;
+
+    ws.check_out(repo.op_id().clone(), None, &base_commit)
+        .block_on()?;
+    fs::write(l3_dir.join("file_L3.txt"), "conflicting-side-2\n")?;
+    let (tree_c2, _) = jj_lib::git_submodules::snapshot_working_copy_submodules(
+        repo.store(),
+        ws.workspace_root(),
+        &base_commit.tree(),
+    )
+    .block_on()?;
+    let mut tx = repo.start_transaction();
+    let commit_c2 = tx
+        .repo_mut()
+        .new_commit(vec![base_commit.id().clone()], tree_c2)
+        .write()
+        .block_on()?;
+    let repo = tx.commit("c2").block_on()?;
+
+    let merged_conflicted =
+        jj_lib::rewrite::merge_commit_trees(repo.as_ref(), &[commit_c1, commit_c2]).block_on()?;
+    assert!(
+        merged_conflicted.has_conflict(),
+        "irreducible inner file conflict at depth 3 must lift to first-class Jujutsu conflict"
+    );
+
+    Ok(())
+}
