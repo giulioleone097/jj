@@ -1212,6 +1212,8 @@ to the current parents may contain changes from multiple commits.
         let options = config.snapshot_options();
 
         // Compare working-copy tree and operation with repo's, and reload as needed.
+        #[cfg(feature = "git")]
+        let workspace_root = self.workspace.workspace_root().to_path_buf();
         let mut locked_ws = self.workspace.start_working_copy_mutation().await?;
 
         let Some((repo, wc_commit)) =
@@ -1229,6 +1231,20 @@ to the current parents may contain changes from multiple commits.
             options.progress = progress.as_deref();
             locked_ws.locked_wc().snapshot(&options).await?
         };
+        #[cfg(feature = "git")]
+        let (new_tree, submodules_changed) =
+            jj_lib::git_submodules::snapshot_working_copy_submodules(
+                self.user_repo.repo().store(),
+                &workspace_root,
+                &new_tree,
+            )
+            .await
+            .map_err(|err| {
+                RunnerError::from(jj_lib::working_copy::SnapshotError::Other {
+                    message: "Failed to snapshot Git submodules".to_string(),
+                    err: err.into(),
+                })
+            })?;
         if new_tree.tree_ids_and_labels() != wc_commit.tree().tree_ids_and_labels() {
             let mut tx = self
                 .options
@@ -1265,6 +1281,20 @@ to the current parents may contain changes from multiple commits.
                     .await?;
             }
             mut_repo.set_wc_commit(workspace_name.clone(), new_wc_commit.id().clone())?;
+            #[cfg(feature = "git")]
+            if submodules_changed {
+                locked_ws
+                    .locked_wc()
+                    .reset(&new_wc_commit)
+                    .await
+                    .map_err(|err| {
+                        RunnerError::from(jj_lib::working_copy::SnapshotError::Other {
+                            message: "Failed to sync working-copy tree after submodule snapshot"
+                                .to_string(),
+                            err: err.into(),
+                        })
+                    })?;
+            }
 
             // Rebase descendants
             let num_rebased = mut_repo.rebase_descendants().await?;
