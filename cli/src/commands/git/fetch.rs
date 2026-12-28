@@ -243,6 +243,12 @@ pub async fn cmd_git_fetch(
     }
 
     let import_stats = git_fetch.import_refs().await?;
+    jj_lib::git_submodules::fetch_submodules_for_commits(
+        tx.repo().store(),
+        tx.repo().view().heads().iter().cloned().collect(),
+    )
+    .await
+    .map_err(|err| user_error(format!("Failed to fetch Git submodules: {err}")))?;
     print_git_import_stats(ui, &tx, &import_stats)?;
 
     if let Some(bookmark_expr) = &common_bookmark_expr {

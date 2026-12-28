@@ -1,4 +1,4 @@
-// Copyright 2023 The Jujutsu Authors
+// Copyright 2023-2026 The Jujutsu Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,10 +19,9 @@ use std::path::PathBuf;
 
 use crate::submodule_store::SubmoduleStore;
 
-/// Default [`SubmoduleStore`] implementation, which stores nothing yet.
+/// Default [`SubmoduleStore`] implementation backed by absorbed Git bare module stores.
 #[derive(Debug)]
 pub struct DefaultSubmoduleStore {
-    #[expect(dead_code)]
     path: PathBuf,
 }
 
@@ -30,7 +29,7 @@ impl DefaultSubmoduleStore {
     /// Name of this submodule store type.
     pub const NAME: &str = "default";
 
-    /// Load an existing SubmoduleStore
+    /// Load an existing `SubmoduleStore`.
     pub fn load(store_path: &Path) -> Self {
         Self {
             path: store_path.to_path_buf(),
@@ -42,6 +41,11 @@ impl DefaultSubmoduleStore {
         Self {
             path: store_path.to_path_buf(),
         }
+    }
+
+    /// Returns the root metadata path of this submodule store.
+    pub fn store_path(&self) -> &Path {
+        &self.path
     }
 }
 

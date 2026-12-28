@@ -536,6 +536,18 @@ impl Workspace {
             return Err(CheckoutError::ConcurrentCheckout);
         }
         let stats = locked_ws.locked_wc().check_out(commit).await?;
+        #[cfg(feature = "git")]
+        crate::git_submodules::reconcile_workspace_submodules(
+            locked_ws.base.repo_loader().store(),
+            locked_ws.base.workspace_root(),
+            old_tree,
+            &commit.tree(),
+        )
+        .await
+        .map_err(|err| CheckoutError::Other {
+            message: "Failed to materialize Git submodules".to_string(),
+            err: err.into(),
+        })?;
         locked_ws
             .finish(operation_id)
             .await

@@ -1,0 +1,314 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+
+use jj_lib::git_submodules::SubmoduleConfigError;
+use jj_lib::git_submodules::SubmoduleCycleGuard;
+use jj_lib::git_submodules::SubmoduleMerkleNode;
+use jj_lib::git_submodules::evaluate_merkle_spine;
+use jj_lib::git_submodules::parse_gitmodules_bytes;
+use jj_lib::git_submodules::resolve_submodule_url;
+use jj_lib::git_submodules::validate_relative_submodule_path;
+use jj_lib::repo::Repo as _;
+use jj_lib::workspace::Workspace;
+use pollster::FutureExt as _;
+use tempfile::TempDir;
+use testutils::TestResult;
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(["-c", "user.name=Test User"])
+        .args(["-c", "user.email=test@example.com"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .expect("failed to invoke git");
+    assert!(
+        output.status.success(),
+        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Builds a real N-level nested Git repository chain `repo_0 -> repo_1 -> ... -> repo_depth`
+/// on disk and returns `(temp_dir, level_repo_paths, level_initial_commits)`.
+fn create_n_level_git_hierarchy(depth: usize) -> (TempDir, Vec<PathBuf>, Vec<String>) {
+    let tmp = tempfile::Builder::new()
+        .prefix("jj-nlevel-sub-")
+        .tempdir()
+        .unwrap();
+    let mut paths = vec![PathBuf::new(); depth + 1];
+    let mut commits = vec![String::new(); depth + 1];
+
+    // Build bottom-up from deepest leaf `depth` up to superproject `0`
+    for level in (0..=depth).rev() {
+        let repo_dir = tmp.path().join(format!("origin_level_{level}"));
+        fs::create_dir_all(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init"]);
+        fs::write(
+            repo_dir.join(format!("file_L{level}.txt")),
+            format!("level-{level}-v1\n"),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "."]);
+
+        if level < depth {
+            let child_url = paths[level + 1].to_str().unwrap();
+            let sub_rel = format!("nested/sub_L{}", level + 1);
+            run_git(&repo_dir, &["submodule", "add", child_url, &sub_rel]);
+        }
+
+        // Also add a clean sibling submodule at level 0 to test Frame Isolation
+        if level == 0 {
+            let sib_origin = tmp.path().join("origin_sibling");
+            fs::create_dir_all(&sib_origin).unwrap();
+            run_git(&sib_origin, &["init"]);
+            fs::write(sib_origin.join("sibling.txt"), "sibling-clean\n").unwrap();
+            run_git(&sib_origin, &["add", "."]);
+            run_git(&sib_origin, &["commit", "-m", "init sibling"]);
+            run_git(
+                &repo_dir,
+                &[
+                    "submodule",
+                    "add",
+                    sib_origin.to_str().unwrap(),
+                    "sibling_sub",
+                ],
+            );
+        }
+
+        run_git(&repo_dir, &["commit", "-m", &format!("init level {level}")]);
+        commits[level] = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        paths[level] = repo_dir;
+    }
+
+    (tmp, paths, commits)
+}
+
+#[test]
+fn test_gitmodules_parser_and_adversarial_validation() {
+    // Valid multi-entry .gitmodules with comments and quotes
+    let raw = br#"
+        # Top comment
+        [submodule "core/alpha"]
+            path = libs/alpha
+            url = ../alpha.git ; inline comment
+            branch = main
+        [submodule "beta"]
+            path = "vendor/beta"
+            url = "https://example.com/beta.git"
+    "#;
+    let parsed = parse_gitmodules_bytes(raw).expect("valid .gitmodules");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].name, "core/alpha");
+    assert_eq!(parsed[0].path, "libs/alpha");
+    assert_eq!(parsed[0].url, "../alpha.git");
+    assert_eq!(parsed[0].branch.as_deref(), Some("main"));
+    assert_eq!(parsed[1].path, "vendor/beta");
+
+    // Path traversal & reserved segment rejection
+    assert!(matches!(
+        validate_relative_submodule_path("../escape"),
+        Err(SubmoduleConfigError::ReservedPathSegment { .. })
+    ));
+    assert!(matches!(
+        validate_relative_submodule_path("a/../../b"),
+        Err(SubmoduleConfigError::ReservedPathSegment { .. })
+    ));
+    assert!(matches!(
+        validate_relative_submodule_path("a/.git/hooks"),
+        Err(SubmoduleConfigError::ReservedPathSegment { .. })
+    ));
+    assert!(matches!(
+        validate_relative_submodule_path("a/.jj/repo"),
+        Err(SubmoduleConfigError::ReservedPathSegment { .. })
+    ));
+    assert!(matches!(
+        validate_relative_submodule_path("/abs/path"),
+        Err(SubmoduleConfigError::InvalidRelativePath(_))
+    ));
+
+    // Prefix-overlapping sibling paths rejected
+    let overlapping = br#"
+        [submodule "a"]
+            path = libs/foo
+            url = https://example.com/a.git
+        [submodule "b"]
+            path = libs/foo/bar
+            url = https://example.com/b.git
+    "#;
+    assert!(matches!(
+        parse_gitmodules_bytes(overlapping),
+        Err(SubmoduleConfigError::OverlappingSubmodulePaths { .. })
+    ));
+
+    // CycleGuard rejects direct & indirect cycles and depth overflow
+    let g0 = SubmoduleCycleGuard::new(3);
+    let g1 = g0.descend("repoA", "c1").unwrap();
+    let g2 = g1.descend("repoB", "c2").unwrap();
+    assert!(matches!(
+        g2.descend("repoA", "c3"),
+        Err(SubmoduleConfigError::CycleDetected { .. })
+    ));
+    let g3 = g2.descend("repoC", "c3").unwrap();
+    assert!(matches!(
+        g3.descend("repoD", "c4"),
+        Err(SubmoduleConfigError::RecursionLimitExceeded { depth: 4, limit: 3 })
+    ));
+
+    // Relative URL resolution
+    assert_eq!(
+        resolve_submodule_url("https://github.com/org/super.git", "../sub.git"),
+        "https://github.com/org/sub.git"
+    );
+
+    // Merkle spine frame isolation
+    let tree = SubmoduleMerkleNode {
+        name: "root".to_string(),
+        rel_path: "root".to_string(),
+        commit_id: "c0".to_string(),
+        local_dirty: false,
+        children: vec![
+            SubmoduleMerkleNode {
+                name: "dirty_branch".to_string(),
+                rel_path: "dirty_branch".to_string(),
+                commit_id: "c_dirty_0".to_string(),
+                local_dirty: false,
+                children: vec![SubmoduleMerkleNode {
+                    name: "deep_leaf".to_string(),
+                    rel_path: "deep_leaf".to_string(),
+                    commit_id: "c_leaf_0".to_string(),
+                    local_dirty: true,
+                    children: vec![],
+                }],
+            },
+            SubmoduleMerkleNode {
+                name: "clean_sibling".to_string(),
+                rel_path: "clean_sibling".to_string(),
+                commit_id: "c_clean_0".to_string(),
+                local_dirty: false,
+                children: vec![],
+            },
+        ],
+    };
+    let mut seq = 0u32;
+    let (snapped, changed) = evaluate_merkle_spine(&tree, &mut |name, _old, _kids| {
+        seq += 1;
+        format!("{name}_new_{seq}")
+    });
+    assert!(changed);
+    assert_eq!(snapped.children[1].commit_id, "c_clean_0");
+    assert_eq!(snapped.children[0].children[0].commit_id, "deep_leaf_new_1");
+    assert_eq!(snapped.children[0].commit_id, "dirty_branch_new_2");
+}
+
+#[test]
+fn test_phase1_five_level_recursive_materialization_and_revision_switch() -> TestResult {
+    // 5-level nested hierarchy: root (L0) -> L1 -> L2 -> L3 -> L4 -> L5
+    let (tmp, origins, initial_commits) = create_n_level_git_hierarchy(5);
+    let settings = testutils::user_settings();
+
+    // Advance L5 in upstream and record a second commit in L0..L5
+    fs::write(origins[5].join("file_L5.txt"), "level-5-v2\n")?;
+    run_git(&origins[5], &["add", "."]);
+    run_git(&origins[5], &["commit", "-m", "L5 v2"]);
+    let mut v2_commits = initial_commits.clone();
+    v2_commits[5] = run_git(&origins[5], &["rev-parse", "HEAD"]);
+    for level in (0..5).rev() {
+        let child_rel = format!("nested/sub_L{}", level + 1);
+        let child_wt = origins[level].join(&child_rel);
+        run_git(&child_wt, &["fetch", "origin"]);
+        run_git(&child_wt, &["checkout", &v2_commits[level + 1]]);
+        run_git(&origins[level], &["add", &child_rel]);
+        run_git(
+            &origins[level],
+            &["commit", "-m", &format!("bump L{}", level + 1)],
+        );
+        v2_commits[level] = run_git(&origins[level], &["rev-parse", "HEAD"]);
+    }
+
+    // Initialize colocated jj workspace from cloned Git repo with 5-level submodules
+    let clone_dir = tmp.path().join("colocated_wc");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            origins[0].to_str().unwrap(),
+            clone_dir.to_str().unwrap(),
+        ],
+    );
+    let (mut ws, repo) = Workspace::init_external_git(
+        &settings,
+        &clone_dir,
+        jj_core::ref_name::WorkspaceName::DEFAULT,
+        &clone_dir.join(".git"),
+    )
+    .block_on()?;
+
+    // Import Git refs so both v1 and v2 commits are in jj's store
+    let mut tx = repo.start_transaction();
+    jj_lib::git::import_refs(
+        tx.repo_mut(),
+        &jj_lib::git::GitImportOptions {
+            abandon_unreachable_commits: false,
+            record_synthetic_predecessors: false,
+            remote_auto_track_bookmarks: std::collections::HashMap::new(),
+        },
+    )
+    .block_on()?;
+    let repo = tx.commit("import git refs").block_on()?;
+
+    let commit_v2 = repo
+        .store()
+        .get_commit(&jj_core::backend::CommitId::try_from_hex(&v2_commits[0]).unwrap())?;
+    let commit_v1 = repo
+        .store()
+        .get_commit(&jj_core::backend::CommitId::try_from_hex(&initial_commits[0]).unwrap())?;
+
+    // Check out v2: all 5 nested levels + sibling must materialize automatically!
+    ws.check_out(repo.op_id().clone(), None, &commit_v2)
+        .block_on()?;
+
+    let l5_file = clone_dir
+        .join("nested/sub_L1/nested/sub_L2/nested/sub_L3/nested/sub_L4/nested/sub_L5/file_L5.txt");
+    assert_eq!(fs::read_to_string(&l5_file)?, "level-5-v2\n");
+    assert_eq!(
+        fs::read_to_string(clone_dir.join("sibling_sub/sibling.txt"))?,
+        "sibling-clean\n"
+    );
+
+    // Verify absorbed bare stores exist at all 5 nested levels under .git/modules/...
+    let absorbed_l5 = clone_dir.join(
+        ".git/modules/nested/sub_L1/modules/nested/sub_L2/modules/nested/sub_L3/modules/nested/\
+         sub_L4/modules/nested/sub_L5",
+    );
+    assert!(absorbed_l5.join("HEAD").is_file());
+
+    // Switch back to historical commit v1: depth-5 leaf must roll back cleanly to v1!
+    ws.check_out(repo.op_id().clone(), Some(&commit_v2.tree()), &commit_v1)
+        .block_on()?;
+    assert_eq!(fs::read_to_string(&l5_file)?, "level-5-v1\n");
+
+    Ok(())
+}

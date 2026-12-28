@@ -583,7 +583,6 @@ fn test_submodule_ignored() {
     let output = work_dir.run_jj(["diff", "--summary"]);
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
-    ignoring git submodule at "sub"
     Done importing changes from the underlying Git repo.
     [EOF]
     "#);
