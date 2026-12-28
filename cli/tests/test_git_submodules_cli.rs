@@ -84,3 +84,85 @@ fn test_cli_n_level_git_clone_and_bottom_up_snapshot() {
         diff_out.stdout.raw()
     );
 }
+
+#[test]
+fn test_cli_n_level_merge_and_op_restore_exact_rollback() {
+    let test_env = TestEnvironment::default();
+    let root = test_env.env_root();
+
+    let l2 = root.join("op_L2");
+    let l1 = root.join("op_L1");
+    let l0 = root.join("op_L0");
+    for (idx, dir) in [(2, &l2), (1, &l1), (0, &l0)] {
+        fs::create_dir_all(dir).unwrap();
+        git_in(dir, &["init"]);
+        fs::write(dir.join(format!("base{idx}.txt")), format!("v1-{idx}\n")).unwrap();
+        git_in(dir, &["add", "."]);
+        if idx == 1 {
+            git_in(dir, &["submodule", "add", l2.to_str().unwrap(), "sub2"]);
+        } else if idx == 0 {
+            git_in(dir, &["submodule", "add", l1.to_str().unwrap(), "sub1"]);
+        }
+        git_in(dir, &["commit", "-m", &format!("base L{idx}")]);
+    }
+
+    let work_root = test_env.work_dir("");
+    work_root
+        .run_jj(["git", "clone", "--colocate", l0.to_str().unwrap(), "app"])
+        .success();
+    let app = test_env.work_dir("app");
+    let f2_path = app.root().join("sub1/sub2/base2.txt");
+    assert_eq!(fs::read_to_string(&f2_path).unwrap(), "v1-2\n");
+
+    // Capture baseline operation ID right after clone
+    let op_id_out = app
+        .run_jj([
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "-T",
+            "self.id().short()",
+        ])
+        .success();
+    let baseline_op = op_id_out.stdout.raw().trim().to_string();
+
+    // Mutate depth-2 submodule across two divergent branches and merge them with `jj new`!
+    app.run_jj(["new", "-m", "branch-left"]).success();
+    fs::write(app.root().join("sub1/sub2/left.txt"), "left-ok\n").unwrap();
+    app.run_jj(["status"]).success();
+
+    app.run_jj(["new", "@-", "-m", "branch-right"]).success();
+    assert!(!app.root().join("sub1/sub2/left.txt").exists());
+    fs::write(app.root().join("sub1/sub2/right.txt"), "right-ok\n").unwrap();
+    app.run_jj(["status"]).success();
+
+    // Content-aware 3-way merge via `jj new` across both branches!
+    app.run_jj([
+        "new",
+        "description(substring:'branch-left')",
+        "description(substring:'branch-right')",
+        "-m",
+        "merged",
+    ])
+    .success();
+    assert_eq!(
+        fs::read_to_string(app.root().join("sub1/sub2/left.txt")).unwrap(),
+        "left-ok\n"
+    );
+    assert_eq!(
+        fs::read_to_string(app.root().join("sub1/sub2/right.txt")).unwrap(),
+        "right-ok\n"
+    );
+
+    // Mutate base2.txt as well
+    fs::write(&f2_path, "v99-mutated\n").unwrap();
+    app.run_jj(["status"]).success();
+
+    // Execute `jj op restore <baseline_op>`: all N levels must revert to exact baseline!
+    app.run_jj(["op", "restore", &baseline_op]).success();
+    assert_eq!(fs::read_to_string(&f2_path).unwrap(), "v1-2\n");
+    assert!(!app.root().join("sub1/sub2/left.txt").exists());
+    assert!(!app.root().join("sub1/sub2/right.txt").exists());
+}
