@@ -1,0 +1,1144 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native N-level hierarchical Git submodule support for Jujutsu.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use futures::AsyncReadExt as _;
+use jj_core::backend::BackendError;
+use jj_core::backend::CommitId;
+use jj_core::backend::TreeValue;
+use jj_core::merged_tree::MergedTree;
+use jj_core::object_id::ObjectId as _;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::store::Store;
+use jj_local_util::file_util;
+use thiserror::Error;
+
+use crate::git::get_git_backend;
+
+/// Maximum allowed N-level submodule recursion depth.
+pub const MAX_SUBMODULE_RECURSION_DEPTH: usize = 64;
+
+/// Canonical `.gitmodules` file name at each repository root.
+pub const GITMODULES_FILE_NAME: &str = ".gitmodules";
+
+/// Canonical absorbed Git modules directory name inside a Git repository dir.
+pub const ABSORBED_MODULES_DIR_NAME: &str = "modules";
+
+/// Configuration and path-hierarchy validation errors for Git submodules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubmoduleConfigError {
+    /// Submodule subsection name in `.gitmodules` was empty.
+    EmptySubmoduleName,
+    /// Two `[submodule "<name>"]` sections declared the same logical name.
+    DuplicateSubmoduleName(String),
+    /// Submodule declaration omitted the required `path` key.
+    MissingSubmodulePath(String),
+    /// Submodule declaration omitted the required `url` key.
+    MissingSubmoduleUrl(String),
+    /// Submodule `path` was empty, absolute, or contained invalid characters.
+    InvalidRelativePath(String),
+    /// Submodule `path` contained a reserved or traversal segment (`.`, `..`, `.git`, `.jj`).
+    ReservedPathSegment {
+        /// Raw path string rejected by validation.
+        path: String,
+        /// Offending segment component.
+        segment: String,
+    },
+    /// Two sibling submodules claimed identical or prefix-nested working-copy paths.
+    OverlappingSubmodulePaths {
+        /// First normalized relative path.
+        first: String,
+        /// Second normalized relative path.
+        second: String,
+    },
+    /// Recursive submodule traversal detected a cycle in the `(module, commit)` spine.
+    CycleDetected {
+        /// Canonical module identifier or URL.
+        module_key: String,
+        /// Git commit hex ID forming the cycle.
+        commit_id: String,
+    },
+    /// Recursive submodule traversal exceeded [`MAX_SUBMODULE_RECURSION_DEPTH`].
+    RecursionLimitExceeded {
+        /// Attempted recursion depth.
+        depth: usize,
+        /// Configured recursion ceiling.
+        limit: usize,
+    },
+}
+
+impl std::fmt::Display for SubmoduleConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptySubmoduleName => write!(f, "Submodule name in .gitmodules cannot be empty"),
+            Self::DuplicateSubmoduleName(name) => {
+                write!(f, "Duplicate submodule name in .gitmodules: '{name}'")
+            }
+            Self::MissingSubmodulePath(name) => {
+                write!(f, "Submodule '{name}' is missing required 'path' entry")
+            }
+            Self::MissingSubmoduleUrl(name) => {
+                write!(f, "Submodule '{name}' is missing required 'url' entry")
+            }
+            Self::InvalidRelativePath(path) => {
+                write!(f, "Invalid relative submodule path: '{path}'")
+            }
+            Self::ReservedPathSegment { path, segment } => {
+                write!(
+                    f,
+                    "Submodule path '{path}' contains reserved segment '{segment}'"
+                )
+            }
+            Self::OverlappingSubmodulePaths { first, second } => {
+                write!(f, "Overlapping submodule paths '{first}' and '{second}'")
+            }
+            Self::CycleDetected {
+                module_key,
+                commit_id,
+            } => {
+                write!(
+                    f,
+                    "Submodule recursion cycle detected for '{module_key}' at commit {commit_id}"
+                )
+            }
+            Self::RecursionLimitExceeded { depth, limit } => {
+                write!(f, "Submodule recursion depth {depth} exceeds limit {limit}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SubmoduleConfigError {}
+
+/// Zero-allocation byte-level check for reserved path segments (`""`, `"."`, `".."`, `".git"`, `".jj"`).
+pub const fn is_reserved_segment_bytes(seg: &[u8]) -> bool {
+    matches!(seg, b"" | b"." | b".." | b".git" | b".jj")
+}
+
+/// Classification result of zero-allocation byte-level relative path validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathBytesCheck {
+    /// Path is valid, non-empty, relative, and free of reserved segments.
+    Valid,
+    /// Path is empty, starts/ends with `/`, contains `//`, `\`, or NUL bytes.
+    InvalidSyntax,
+    /// Path contains a reserved segment at byte range `(start, end)`.
+    ReservedSegment(usize, usize),
+}
+
+/// Zero-allocation byte-level relative POSIX path validator.
+pub fn classify_relative_path_bytes(bytes: &[u8]) -> PathBytesCheck {
+    let len = bytes.len();
+    if len == 0 || bytes[0] == b'/' || bytes[len - 1] == b'/' {
+        return PathBytesCheck::InvalidSyntax;
+    }
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' || b == 0 {
+            return PathBytesCheck::InvalidSyntax;
+        }
+        if b == b'/' {
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty() {
+                return PathBytesCheck::InvalidSyntax;
+            }
+            if is_reserved_segment_bytes(seg) {
+                return PathBytesCheck::ReservedSegment(seg_start, i);
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    let last_seg = &bytes[seg_start..len];
+    if last_seg.is_empty() {
+        return PathBytesCheck::InvalidSyntax;
+    }
+    if is_reserved_segment_bytes(last_seg) {
+        return PathBytesCheck::ReservedSegment(seg_start, len);
+    }
+    PathBytesCheck::Valid
+}
+
+/// Zero-allocation byte-level prefix overlap check between two normalized relative POSIX paths.
+pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0usize;
+    while i < min_len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    if a.len() == b.len() {
+        true
+    } else if a.len() < b.len() {
+        b[a.len()] == b'/'
+    } else {
+        a[b.len()] == b'/'
+    }
+}
+
+/// Zero-allocation cycle and depth-bound check over `(module_fingerprint, commit_fingerprint)` spine.
+pub fn can_descend_fingerprint_spine(
+    spine: &[(u64, u64)],
+    limit: usize,
+    candidate: (u64, u64),
+) -> Result<(), bool> {
+    if spine.len() + 1 > limit {
+        // `Err(true)` indicates recursion depth ceiling reached.
+        return Err(true);
+    }
+    let mut i = 0usize;
+    while i < spine.len() {
+        if spine[i].0 == candidate.0 && spine[i].1 == candidate.1 {
+            // `Err(false)` indicates cycle detected.
+            return Err(false);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Zero-allocation bottom-up Merkle spine step.
+///
+/// Returns `(next_commit_token, next_local_dirty, did_change)`.
+pub const fn merkle_spine_step_kernel(
+    current_commit: u64,
+    local_dirty: bool,
+    any_child_changed: bool,
+    minted_commit: u64,
+) -> (u64, bool, bool) {
+    let changed = local_dirty || any_child_changed;
+    if changed {
+        (minted_commit, false, true)
+    } else {
+        (current_commit, false, false)
+    }
+}
+
+/// Validated declaration of a single Git submodule parsed from `.gitmodules`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleConfigEntry {
+    /// Logical submodule name from `[submodule "<name>"]` (used under `.git/modules/<name>`).
+    pub name: String,
+    /// Validated relative POSIX path within the containing repository's tree.
+    pub path: String,
+    /// Raw or relative remote URL configured in `.gitmodules`.
+    pub url: String,
+    /// Optional tracked branch configured in `.gitmodules`.
+    pub branch: Option<String>,
+}
+
+/// Returns `true` if `segment` is empty or matches a reserved VCS/traversal component.
+pub fn is_reserved_path_segment(segment: &str) -> bool {
+    is_reserved_segment_bytes(segment.as_bytes())
+}
+
+/// Validates a relative POSIX submodule path or logical module name path against traversal.
+pub fn validate_relative_submodule_path(raw: &str) -> Result<String, SubmoduleConfigError> {
+    match classify_relative_path_bytes(raw.as_bytes()) {
+        PathBytesCheck::Valid => Ok(raw.to_string()),
+        PathBytesCheck::InvalidSyntax => {
+            Err(SubmoduleConfigError::InvalidRelativePath(raw.to_string()))
+        }
+        PathBytesCheck::ReservedSegment(start, end) => {
+            Err(SubmoduleConfigError::ReservedPathSegment {
+                path: raw.to_string(),
+                segment: raw[start..end].to_string(),
+            })
+        }
+    }
+}
+
+/// Returns `true` if two normalized relative POSIX paths are equal or one is an ancestor directory of the other.
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    paths_overlap_bytes(a.as_bytes(), b.as_bytes())
+}
+
+/// Validates a list of parsed [`SubmoduleConfigEntry`] items and sorts them deterministically by `path`.
+pub fn validate_submodule_entries(
+    entries: Vec<SubmoduleConfigEntry>,
+) -> Result<Vec<SubmoduleConfigEntry>, SubmoduleConfigError> {
+    let mut validated: Vec<SubmoduleConfigEntry> = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        let trimmed_name = entry.name.trim();
+        if trimmed_name.is_empty() {
+            return Err(SubmoduleConfigError::EmptySubmoduleName);
+        }
+        drop(validate_relative_submodule_path(trimmed_name)?);
+        entry.name = trimmed_name.to_string();
+        entry.path = validate_relative_submodule_path(entry.path.trim())?;
+        let trimmed_url = entry.url.trim();
+        if trimmed_url.is_empty() {
+            return Err(SubmoduleConfigError::MissingSubmoduleUrl(entry.name));
+        }
+        entry.url = trimmed_url.to_string();
+        for prev in &validated {
+            if prev.name == entry.name {
+                return Err(SubmoduleConfigError::DuplicateSubmoduleName(entry.name));
+            }
+            if paths_overlap(&prev.path, &entry.path) {
+                return Err(SubmoduleConfigError::OverlappingSubmodulePaths {
+                    first: prev.path.clone(),
+                    second: entry.path,
+                });
+            }
+        }
+        validated.push(entry);
+    }
+    validated.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(validated)
+}
+
+#[derive(Default)]
+struct RawSubmoduleDraft {
+    name: String,
+    path: Option<String>,
+    url: Option<String>,
+    branch: Option<String>,
+}
+
+/// Parses a `.gitmodules` blob into validated, deterministically ordered [`SubmoduleConfigEntry`] items.
+pub fn parse_gitmodules_bytes(
+    bytes: &[u8],
+) -> Result<Vec<SubmoduleConfigEntry>, SubmoduleConfigError> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    };
+    let mut drafts: Vec<RawSubmoduleDraft> = Vec::new();
+    let mut active_idx: Option<usize> = None;
+
+    for raw_line in text.lines() {
+        let line = strip_unquoted_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            active_idx = None;
+            let header = line[1..line.len() - 1].trim();
+            if let Some(sub_name) = parse_submodule_section_header(header)? {
+                drafts.push(RawSubmoduleDraft {
+                    name: sub_name,
+                    path: None,
+                    url: None,
+                    branch: None,
+                });
+                active_idx = Some(drafts.len() - 1);
+            }
+            continue;
+        }
+        if let (Some(idx), Some((raw_key, raw_val))) = (active_idx, line.split_once('=')) {
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = unquote_git_config_value(raw_val.trim());
+            let draft = &mut drafts[idx];
+            match key.as_str() {
+                "path" => draft.path = Some(val),
+                "url" => draft.url = Some(val),
+                "branch" if !val.is_empty() => {
+                    draft.branch = Some(val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(drafts.len());
+    for RawSubmoduleDraft {
+        name,
+        path,
+        url,
+        branch,
+    } in drafts
+    {
+        let Some(path) = path else {
+            return Err(SubmoduleConfigError::MissingSubmodulePath(name));
+        };
+        let Some(url) = url else {
+            return Err(SubmoduleConfigError::MissingSubmoduleUrl(name));
+        };
+        entries.push(SubmoduleConfigEntry {
+            name,
+            path,
+            url,
+            branch,
+        });
+    }
+    validate_submodule_entries(entries)
+}
+
+fn strip_unquoted_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_submodule_section_header(header: &str) -> Result<Option<String>, SubmoduleConfigError> {
+    let Some(quote_start) = header.find('"') else {
+        return Ok(None);
+    };
+    let section_kind = header[..quote_start].trim();
+    if !section_kind.eq_ignore_ascii_case("submodule") {
+        return Ok(None);
+    }
+    let after_open = &header[quote_start + 1..];
+    if !after_open.ends_with('"') {
+        return Err(SubmoduleConfigError::EmptySubmoduleName);
+    }
+    let inner = &after_open[..after_open.len() - 1];
+    let unescaped = unescape_git_string(inner);
+    if unescaped.trim().is_empty() {
+        return Err(SubmoduleConfigError::EmptySubmoduleName);
+    }
+    Ok(Some(unescaped))
+}
+
+fn unquote_git_config_value(val: &str) -> String {
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+        unescape_git_string(&val[1..val.len() - 1])
+    } else {
+        unescape_git_string(val)
+    }
+}
+
+fn unescape_git_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Resolves a potentially relative `.gitmodules` URL (`./foo` or `../foo`) against the parent repo URL.
+pub fn resolve_submodule_url(parent_url: &str, child_url: &str) -> String {
+    if !(child_url.starts_with("./") || child_url.starts_with("../")) {
+        return child_url.to_string();
+    }
+    let mut base = parent_url.trim_end_matches('/').to_string();
+    let mut rel = child_url;
+    while !rel.is_empty() {
+        if let Some(rest) = rel.strip_prefix("./") {
+            rel = rest;
+        } else if let Some(rest) = rel.strip_prefix("../") {
+            rel = rest;
+            if let Some(pos) = base.rfind(['/', ':']) {
+                base.truncate(pos);
+            }
+        } else {
+            break;
+        }
+    }
+    if base.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
+/// Cycle and recursion-depth guard across an N-level submodule spine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleCycleGuard {
+    spine: Vec<(String, String)>,
+    limit: usize,
+}
+
+impl Default for SubmoduleCycleGuard {
+    fn default() -> Self {
+        Self::new(MAX_SUBMODULE_RECURSION_DEPTH)
+    }
+}
+
+impl SubmoduleCycleGuard {
+    /// Creates an empty root cycle guard with the given depth ceiling.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            spine: Vec::new(),
+            limit,
+        }
+    }
+
+    /// Current nesting depth (`0` at superproject root).
+    pub fn depth(&self) -> usize {
+        self.spine.len()
+    }
+
+    /// Attempts to descend into `(module_key, commit_id)`, rejecting cycles and depth overflows.
+    pub fn descend(&self, module_key: &str, commit_id: &str) -> Result<Self, SubmoduleConfigError> {
+        let next_depth = self.spine.len() + 1;
+        if next_depth > self.limit {
+            return Err(SubmoduleConfigError::RecursionLimitExceeded {
+                depth: next_depth,
+                limit: self.limit,
+            });
+        }
+        if self.spine.iter().any(|(m, _)| m == module_key) {
+            return Err(SubmoduleConfigError::CycleDetected {
+                module_key: module_key.to_string(),
+                commit_id: commit_id.to_string(),
+            });
+        }
+        let mut next_spine = self.spine.clone();
+        next_spine.push((module_key.to_string(), commit_id.to_string()));
+        Ok(Self {
+            spine: next_spine,
+            limit: self.limit,
+        })
+    }
+}
+
+/// N-ary Merkle tree node state for lazy bottom-up submodule snapshotting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleMerkleNode {
+    /// Logical submodule name.
+    pub name: String,
+    /// Relative path inside parent repository.
+    pub rel_path: String,
+    /// Current recorded gitlink commit ID hex.
+    pub commit_id: String,
+    /// Whether files directly inside this submodule working tree are modified.
+    pub local_dirty: bool,
+    /// Nested child submodules at depth `k + 1`.
+    pub children: Vec<Self>,
+}
+
+impl SubmoduleMerkleNode {
+    /// Returns `true` iff this node or any descendant at arbitrary depth `N` is dirty.
+    pub fn has_dirty_descendant(&self) -> bool {
+        self.local_dirty || self.children.iter().any(Self::has_dirty_descendant)
+    }
+}
+
+/// Evaluates lazy bottom-up Merkle snapshotting across an N-level [`SubmoduleMerkleNode`] tree.
+pub fn evaluate_merkle_spine<F>(
+    node: &SubmoduleMerkleNode,
+    mint_commit: &mut F,
+) -> (SubmoduleMerkleNode, bool)
+where
+    F: FnMut(&str, &str, &[(String, String)]) -> String,
+{
+    let mut updated_children = Vec::with_capacity(node.children.len());
+    let mut any_child_changed = false;
+    for child in &node.children {
+        let (child_next, child_changed) = evaluate_merkle_spine(child, mint_commit);
+        if child_changed {
+            any_child_changed = true;
+        }
+        updated_children.push(child_next);
+    }
+    let (_, next_dirty, changed) =
+        merkle_spine_step_kernel(0, node.local_dirty, any_child_changed, 1);
+    let next_commit_id = if changed {
+        let child_links: Vec<(String, String)> = updated_children
+            .iter()
+            .map(|c| (c.rel_path.clone(), c.commit_id.clone()))
+            .collect();
+        mint_commit(&node.name, &node.commit_id, &child_links)
+    } else {
+        node.commit_id.clone()
+    };
+    (
+        SubmoduleMerkleNode {
+            name: node.name.clone(),
+            rel_path: node.rel_path.clone(),
+            commit_id: next_commit_id,
+            local_dirty: next_dirty,
+            children: updated_children,
+        },
+        changed,
+    )
+}
+
+/// Simplified tree entry classification for three-way submodule merge decisions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmoduleTreeEntryKind {
+    /// Path is absent in this tree side.
+    Absent,
+    /// Regular file or executable identified by compact content token.
+    File(u64),
+    /// Symbolic link identified by compact target token.
+    Symlink(u64),
+    /// Git submodule gitlink identified by compact commit token.
+    GitSubmodule(u64),
+    /// Subdirectory tree identified by compact tree token.
+    Tree(u64),
+}
+
+/// Three-way merge classification prior to recursive inner submodule content merging.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmoduleMerge3<T> {
+    /// Trivial or content-aware resolved entry.
+    Resolved(T),
+    /// Irreducible 3-way conflict preserving exact `(base, left, right)` sides.
+    Conflict {
+        /// Common ancestor value.
+        base: T,
+        /// Left branch value.
+        left: T,
+        /// Right branch value.
+        right: T,
+    },
+}
+
+/// Generic zero-allocation 3-way merge law satisfying idempotence, base-identity, commutativity, and zero data loss.
+pub fn evaluate_three_way_merge<T: Clone + Eq>(
+    base: &T,
+    left: &T,
+    right: &T,
+) -> SubmoduleMerge3<T> {
+    if left == right {
+        SubmoduleMerge3::Resolved(left.clone())
+    } else if base == left {
+        SubmoduleMerge3::Resolved(right.clone())
+    } else if base == right {
+        SubmoduleMerge3::Resolved(left.clone())
+    } else {
+        SubmoduleMerge3::Conflict {
+            base: base.clone(),
+            left: left.clone(),
+            right: right.clone(),
+        }
+    }
+}
+
+/// Operational errors encountered while coordinating N-level Git submodule repositories.
+#[derive(Debug, Error)]
+pub enum SubmoduleCoordinatorError {
+    /// Invalid `.gitmodules` configuration or submodule path hierarchy.
+    #[error(transparent)]
+    Config(#[from] SubmoduleConfigError),
+    /// Jujutsu commit/tree backend failure.
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    /// Filesystem I/O failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Git command invocation failure inside an absorbed submodule store.
+    #[error("Git submodule operation failed: {0}")]
+    GitCommand(String),
+}
+
+/// Computes the canonical absorbed Git bare directory `<super_git_dir>/modules/<m1>/.../modules/<mN>`.
+pub fn absorbed_module_git_dir(super_git_dir: &Path, module_chain: &[String]) -> PathBuf {
+    let mut dir = super_git_dir.to_path_buf();
+    for module_name in module_chain {
+        dir.push(ABSORBED_MODULES_DIR_NAME);
+        for seg in module_name.split('/') {
+            dir.push(seg);
+        }
+    }
+    dir
+}
+
+fn run_git_cmd(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    args: &[&str],
+) -> Result<String, SubmoduleCoordinatorError> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "protocol.file.allow=always"]);
+    cmd.args(["-c", "submodule.recurse=false"]);
+    if let Some(gd) = git_dir {
+        cmd.arg(format!("--git-dir={}", gd.display()));
+    }
+    if let Some(wt) = work_tree {
+        cmd.arg(format!("--work-tree={}", wt.display()));
+    }
+    cmd.args(args);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(SubmoduleCoordinatorError::GitCommand(format!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn git_commit_exists(module_git_dir: &Path, commit_hex: &str) -> bool {
+    let spec = format!("{commit_hex}^{{commit}}");
+    run_git_cmd(Some(module_git_dir), None, &["cat-file", "-e", &spec]).is_ok()
+}
+
+fn resolve_super_origin_url(super_git_dir: &Path, fallback_root: &Path) -> String {
+    if let Ok(url) = run_git_cmd(
+        Some(super_git_dir),
+        None,
+        &["config", "--get", "remote.origin.url"],
+    ) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    fallback_root.to_string_lossy().into_owned()
+}
+
+fn ensure_absorbed_module_commit(
+    module_git_dir: &Path,
+    resolved_url: &str,
+    commit_hex: &str,
+) -> Result<bool, SubmoduleCoordinatorError> {
+    if !module_git_dir.join("HEAD").is_file() {
+        fs::create_dir_all(module_git_dir)?;
+        run_git_cmd(
+            None,
+            None,
+            &["init", "--bare", &module_git_dir.to_string_lossy()],
+        )?;
+    }
+    if run_git_cmd(
+        Some(module_git_dir),
+        None,
+        &["config", "--get", "remote.origin.url"],
+    )
+    .is_ok()
+    {
+        drop(run_git_cmd(
+            Some(module_git_dir),
+            None,
+            &["remote", "set-url", "origin", resolved_url],
+        ));
+    } else {
+        drop(run_git_cmd(
+            Some(module_git_dir),
+            None,
+            &["remote", "add", "origin", resolved_url],
+        ));
+    }
+
+    if git_commit_exists(module_git_dir, commit_hex) {
+        return Ok(true);
+    }
+
+    drop(run_git_cmd(
+        Some(module_git_dir),
+        None,
+        &["fetch", "--tags", "origin"],
+    ));
+    if git_commit_exists(module_git_dir, commit_hex) {
+        return Ok(true);
+    }
+
+    drop(run_git_cmd(
+        Some(module_git_dir),
+        None,
+        &["fetch", "origin", commit_hex],
+    ));
+    Ok(git_commit_exists(module_git_dir, commit_hex))
+}
+
+fn read_gitlinks_in_git_commit(
+    module_git_dir: &Path,
+    commit_hex: &str,
+) -> Result<BTreeMap<String, String>, SubmoduleCoordinatorError> {
+    let out = run_git_cmd(
+        Some(module_git_dir),
+        None,
+        &["ls-tree", "-r", "-z", commit_hex],
+    )?;
+    let mut map = BTreeMap::new();
+    for entry in out.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((meta, rel_path)) = entry.split_once('\t') {
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next().unwrap_or("");
+            let kind = parts.next().unwrap_or("");
+            let oid = parts.next().unwrap_or("");
+            if mode == "160000" && kind == "commit" && !oid.is_empty() {
+                map.insert(rel_path.to_string(), oid.to_string());
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn read_gitmodules_in_git_commit(
+    module_git_dir: &Path,
+    commit_hex: &str,
+) -> Result<Option<Vec<SubmoduleConfigEntry>>, SubmoduleCoordinatorError> {
+    let spec = format!("{commit_hex}:{GITMODULES_FILE_NAME}");
+    let mut cmd = Command::new("git");
+    cmd.arg(format!("--git-dir={}", module_git_dir.display()));
+    cmd.args(["cat-file", "blob", &spec]);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let entries = parse_gitmodules_bytes(&output.stdout)?;
+    Ok(Some(entries))
+}
+
+async fn read_top_level_submodules_from_tree(
+    tree: &MergedTree,
+) -> Result<Vec<(SubmoduleConfigEntry, String)>, SubmoduleCoordinatorError> {
+    let gm_path =
+        RepoPath::from_internal_string(GITMODULES_FILE_NAME).expect("valid .gitmodules path");
+    let gm_val = tree.path_value(gm_path).await?;
+    let Some(TreeValue::File { id, .. }) = gm_val.as_normal() else {
+        return Ok(Vec::new());
+    };
+    let mut reader = tree.store().read_file(gm_path, id).await?;
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| BackendError::ReadFile {
+            path: gm_path.to_owned(),
+            id: id.clone(),
+            source: err.into(),
+        })?;
+    let entries = parse_gitmodules_bytes(&buf)?;
+    let mut resolved = Vec::new();
+    for entry in entries {
+        let Ok(sub_path) = RepoPathBuf::from_internal_string(entry.path.clone()) else {
+            continue;
+        };
+        let val = tree.path_value(&sub_path).await?;
+        if let Some(TreeValue::GitSubmodule(cid)) = val.as_normal() {
+            resolved.push((entry, cid.hex()));
+        }
+    }
+    Ok(resolved)
+}
+
+fn is_submodule_worktree_clean(
+    module_git_dir: &Path,
+    sub_worktree: &Path,
+    expected_cid: &str,
+) -> bool {
+    if !module_git_dir.join("HEAD").is_file() || !sub_worktree.is_dir() {
+        return true;
+    }
+    let Ok(head_out) = run_git_cmd(Some(module_git_dir), None, &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    if head_out.trim() != expected_cid {
+        return false;
+    }
+    let Ok(status_out) = run_git_cmd(
+        Some(module_git_dir),
+        Some(sub_worktree),
+        &["status", "--porcelain", "--ignore-submodules=all", "-uall"],
+    ) else {
+        return false;
+    };
+    status_out.trim().is_empty()
+}
+
+fn prune_submodule_worktree_recursive(
+    super_git_dir: &Path,
+    module_chain: &[String],
+    sub_worktree: &Path,
+    old_cid: &str,
+    stop_dir: &Path,
+) -> Result<(), SubmoduleCoordinatorError> {
+    if !sub_worktree.exists() {
+        return Ok(());
+    }
+    let module_git_dir = absorbed_module_git_dir(super_git_dir, module_chain);
+    if module_git_dir.join("HEAD").is_file()
+        && let Ok(Some(child_entries)) = read_gitmodules_in_git_commit(&module_git_dir, old_cid)
+        && let Ok(child_links) = read_gitlinks_in_git_commit(&module_git_dir, old_cid)
+    {
+        for child in child_entries {
+            if let Some(child_cid) = child_links.get(&child.path) {
+                let mut child_chain = module_chain.to_vec();
+                child_chain.push(child.name);
+                let child_wt = sub_worktree.join(&child.path);
+                prune_submodule_worktree_recursive(
+                    super_git_dir,
+                    &child_chain,
+                    &child_wt,
+                    child_cid,
+                    sub_worktree,
+                )?;
+            }
+        }
+    }
+
+    if is_submodule_worktree_clean(&module_git_dir, sub_worktree, old_cid) {
+        drop(fs::remove_dir_all(sub_worktree));
+        let mut cur = sub_worktree.parent();
+        while let Some(dir) = cur {
+            if dir == stop_dir || fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    Ok(())
+}
+
+fn materialize_node_recursive(
+    super_git_dir: &Path,
+    module_chain: &[String],
+    parent_url: &str,
+    parent_worktree: &Path,
+    entry: &SubmoduleConfigEntry,
+    target_cid: &str,
+    guard: &SubmoduleCycleGuard,
+) -> Result<(), SubmoduleCoordinatorError> {
+    let resolved_url = resolve_submodule_url(parent_url, &entry.url);
+    let next_guard = guard.descend(&resolved_url, target_cid)?;
+    let module_git_dir = absorbed_module_git_dir(super_git_dir, module_chain);
+
+    if !ensure_absorbed_module_commit(&module_git_dir, &resolved_url, target_cid)? {
+        return Ok(());
+    }
+
+    let sub_worktree = parent_worktree.join(&entry.path);
+    fs::create_dir_all(&sub_worktree)?;
+
+    // If this submodule worktree was already checked out at a different commit, prune removed nested children first.
+    if sub_worktree.join(".git").exists()
+        && let Ok(prev_head_raw) = run_git_cmd(Some(&module_git_dir), None, &["rev-parse", "HEAD"])
+    {
+        let prev_head = prev_head_raw.trim();
+        if prev_head != target_cid
+            && let Ok(Some(old_kids)) = read_gitmodules_in_git_commit(&module_git_dir, prev_head)
+            && let Ok(old_links) = read_gitlinks_in_git_commit(&module_git_dir, prev_head)
+        {
+            let new_kids_paths: std::collections::HashSet<String> =
+                read_gitmodules_in_git_commit(&module_git_dir, target_cid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| e.path)
+                    .collect();
+            for old_kid in old_kids {
+                if !new_kids_paths.contains(&old_kid.path)
+                    && let Some(old_kid_cid) = old_links.get(&old_kid.path)
+                {
+                    let mut child_chain = module_chain.to_vec();
+                    child_chain.push(old_kid.name);
+                    prune_submodule_worktree_recursive(
+                        super_git_dir,
+                        &child_chain,
+                        &sub_worktree.join(&old_kid.path),
+                        old_kid_cid,
+                        &sub_worktree,
+                    )?;
+                }
+            }
+        }
+    }
+
+    let canon_wt = fs::canonicalize(&sub_worktree).unwrap_or_else(|_| sub_worktree.clone());
+    let canon_gd = fs::canonicalize(&module_git_dir).unwrap_or_else(|_| module_git_dir.clone());
+    let rel_gitdir = file_util::relative_path(&canon_wt, &canon_gd);
+    let rel_worktree = file_util::relative_path(&canon_gd, &canon_wt);
+
+    let gitfile_path = sub_worktree.join(".git");
+    if gitfile_path.is_file() || !gitfile_path.exists() {
+        fs::write(&gitfile_path, format!("gitdir: {}\n", rel_gitdir.display()))?;
+        drop(run_git_cmd(
+            Some(&module_git_dir),
+            None,
+            &["config", "core.bare", "false"],
+        ));
+        drop(run_git_cmd(
+            Some(&module_git_dir),
+            None,
+            &["config", "core.worktree", &rel_worktree.to_string_lossy()],
+        ));
+    }
+
+    run_git_cmd(
+        Some(&module_git_dir),
+        Some(&sub_worktree),
+        &["checkout", "--force", "--detach", target_cid],
+    )?;
+
+    if let Some(child_entries) = read_gitmodules_in_git_commit(&module_git_dir, target_cid)? {
+        let child_links = read_gitlinks_in_git_commit(&module_git_dir, target_cid)?;
+        for child in child_entries {
+            if let Some(child_cid) = child_links.get(&child.path) {
+                let mut child_chain = module_chain.to_vec();
+                child_chain.push(child.name.clone());
+                materialize_node_recursive(
+                    super_git_dir,
+                    &child_chain,
+                    &resolved_url,
+                    &sub_worktree,
+                    &child,
+                    child_cid,
+                    &next_guard,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn fetch_node_recursive(
+    super_git_dir: &Path,
+    module_chain: &[String],
+    parent_url: &str,
+    entry: &SubmoduleConfigEntry,
+    target_cid: &str,
+    guard: &SubmoduleCycleGuard,
+) -> Result<(), SubmoduleCoordinatorError> {
+    let resolved_url = resolve_submodule_url(parent_url, &entry.url);
+    let next_guard = guard.descend(&resolved_url, target_cid)?;
+    let module_git_dir = absorbed_module_git_dir(super_git_dir, module_chain);
+    if !ensure_absorbed_module_commit(&module_git_dir, &resolved_url, target_cid)? {
+        return Ok(());
+    }
+    if let Some(child_entries) = read_gitmodules_in_git_commit(&module_git_dir, target_cid)? {
+        let child_links = read_gitlinks_in_git_commit(&module_git_dir, target_cid)?;
+        for child in child_entries {
+            if let Some(child_cid) = child_links.get(&child.path) {
+                let mut child_chain = module_chain.to_vec();
+                child_chain.push(child.name.clone());
+                fetch_node_recursive(
+                    super_git_dir,
+                    &child_chain,
+                    &resolved_url,
+                    &child,
+                    child_cid,
+                    &next_guard,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fetches N-level Git submodule commits referenced by the given superproject `commit_ids`.
+pub async fn fetch_submodules_for_commits(
+    store: &Arc<Store>,
+    commit_ids: Vec<CommitId>,
+) -> Result<(), SubmoduleCoordinatorError> {
+    let Ok(git_backend) = get_git_backend(store) else {
+        return Ok(());
+    };
+    let super_git_dir = git_backend.git_repo_path();
+    let origin_url = resolve_super_origin_url(super_git_dir, super_git_dir);
+    let guard = SubmoduleCycleGuard::default();
+
+    for cid in commit_ids {
+        let Ok(commit) = store.get_commit_async(&cid).await else {
+            continue;
+        };
+        let top_subs = read_top_level_submodules_from_tree(&commit.tree()).await?;
+        for (entry, sub_cid) in top_subs {
+            let chain = vec![entry.name.clone()];
+            fetch_node_recursive(super_git_dir, &chain, &origin_url, &entry, &sub_cid, &guard)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reconciles all N hierarchical levels of Git submodules on disk during `Workspace::check_out`
+/// (including `jj git clone`, `jj new`, `jj edit`, and `jj op restore`).
+pub async fn reconcile_workspace_submodules(
+    store: &Arc<Store>,
+    workspace_root: &Path,
+    old_tree: Option<&MergedTree>,
+    new_tree: &MergedTree,
+) -> Result<(), SubmoduleCoordinatorError> {
+    let Ok(git_backend) = get_git_backend(store) else {
+        return Ok(());
+    };
+    let super_git_dir = git_backend.git_repo_path();
+    let super_origin = resolve_super_origin_url(super_git_dir, workspace_root);
+
+    let old_subs = match old_tree {
+        Some(prev) => read_top_level_submodules_from_tree(prev)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let new_subs = read_top_level_submodules_from_tree(new_tree).await?;
+
+    let new_paths: std::collections::HashSet<&str> =
+        new_subs.iter().map(|(e, _)| e.path.as_str()).collect();
+
+    // Bottom-up pruning of submodules removed between `old_tree` and `new_tree`.
+    for (old_entry, old_cid) in &old_subs {
+        if !new_paths.contains(old_entry.path.as_str()) {
+            let chain = vec![old_entry.name.clone()];
+            let sub_wt = workspace_root.join(&old_entry.path);
+            prune_submodule_worktree_recursive(
+                super_git_dir,
+                &chain,
+                &sub_wt,
+                old_cid,
+                workspace_root,
+            )?;
+        }
+    }
+
+    // Top-down N-level recursive materialization of active submodules.
+    let guard = SubmoduleCycleGuard::default();
+    for (entry, target_cid) in &new_subs {
+        let chain = vec![entry.name.clone()];
+        materialize_node_recursive(
+            super_git_dir,
+            &chain,
+            &super_origin,
+            workspace_root,
+            entry,
+            target_cid,
+            &guard,
+        )?;
+    }
+
+    Ok(())
+}
