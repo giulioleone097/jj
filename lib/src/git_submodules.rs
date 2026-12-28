@@ -24,8 +24,10 @@ use std::sync::Arc;
 
 use futures::AsyncReadExt as _;
 use jj_core::backend::BackendError;
+use jj_core::backend::BackendResult;
 use jj_core::backend::CommitId;
 use jj_core::backend::TreeValue;
+use jj_core::commit::Commit;
 use jj_core::merged_tree::MergedTree;
 use jj_core::merged_tree_builder::MergedTreeBuilder;
 use jj_core::object_id::ObjectId as _;
@@ -1316,5 +1318,238 @@ pub async fn snapshot_working_copy_submodules(
         Ok((next_tree, true))
     } else {
         Ok((current_tree.clone(), false))
+    }
+}
+
+fn rewrite_git_commit_with_child_gitlinks(
+    module_git_dir: &Path,
+    source_cid: &str,
+    overrides: &[(String, String)],
+) -> Result<String, SubmoduleCoordinatorError> {
+    if overrides.is_empty() {
+        return Ok(source_cid.to_string());
+    }
+    let tmp_idx_dir = tempfile::Builder::new().prefix("jj-sub-idx-").tempdir()?;
+    let idx_path = tmp_idx_dir.path().join("index");
+
+    let run_with_idx = |args: &[&str]| -> Result<String, SubmoduleCoordinatorError> {
+        let mut cmd = Command::new("git");
+        cmd.arg(format!("--git-dir={}", module_git_dir.display()));
+        cmd.env("GIT_INDEX_FILE", &idx_path);
+        cmd.args(args);
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(SubmoduleCoordinatorError::GitCommand(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+
+    drop(run_with_idx(&["read-tree", source_cid])?);
+    for (rel_path, new_cid) in overrides {
+        let info = format!("160000,{new_cid},{rel_path}");
+        drop(run_with_idx(&["update-index", "--cacheinfo", &info])?);
+    }
+    let patched_tree = run_with_idx(&["write-tree"])?;
+    mint_git_commit_in_module(
+        module_git_dir,
+        &patched_tree,
+        &[source_cid],
+        "jj: temporary child gitlink projection",
+    )
+}
+
+fn try_merge_submodule_commits_recursive(
+    super_git_dir: &Path,
+    module_chain: &[String],
+    base_cid: Option<&str>,
+    left_cid: &str,
+    right_cid: &str,
+    guard: &SubmoduleCycleGuard,
+) -> Result<Option<String>, SubmoduleCoordinatorError> {
+    let module_key = module_chain.join("/");
+    let next_guard = guard.descend(&module_key, left_cid)?;
+    let module_git_dir = absorbed_module_git_dir(super_git_dir, module_chain);
+    if !module_git_dir.join("HEAD").is_file()
+        || !git_commit_exists(&module_git_dir, left_cid)
+        || !git_commit_exists(&module_git_dir, right_cid)
+    {
+        return Ok(None);
+    }
+
+    // 1. Recursively resolve divergent child submodule gitlinks at depth `k + 1 .. N` first!
+    let left_children =
+        read_gitmodules_in_git_commit(&module_git_dir, left_cid)?.unwrap_or_default();
+    let base_links = match base_cid {
+        Some(b) if git_commit_exists(&module_git_dir, b) => {
+            read_gitlinks_in_git_commit(&module_git_dir, b)?
+        }
+        _ => BTreeMap::new(),
+    };
+    let left_links = read_gitlinks_in_git_commit(&module_git_dir, left_cid)?;
+    let right_links = read_gitlinks_in_git_commit(&module_git_dir, right_cid)?;
+
+    let mut child_overrides: Vec<(String, String)> = Vec::new();
+    for child in &left_children {
+        if let (Some(l_child), Some(r_child)) =
+            (left_links.get(&child.path), right_links.get(&child.path))
+        {
+            let b_child = base_links.get(&child.path).map(String::as_str);
+            if l_child != r_child
+                && Some(l_child.as_str()) != b_child
+                && Some(r_child.as_str()) != b_child
+            {
+                let mut child_chain = module_chain.to_vec();
+                child_chain.push(child.name.clone());
+                let Some(merged_child) = try_merge_submodule_commits_recursive(
+                    super_git_dir,
+                    &child_chain,
+                    b_child,
+                    l_child,
+                    r_child,
+                    &next_guard,
+                )?
+                else {
+                    return Ok(None);
+                };
+                child_overrides.push((child.path.clone(), merged_child));
+            }
+        }
+    }
+
+    let eff_left =
+        rewrite_git_commit_with_child_gitlinks(&module_git_dir, left_cid, &child_overrides)?;
+    let eff_right =
+        rewrite_git_commit_with_child_gitlinks(&module_git_dir, right_cid, &child_overrides)?;
+
+    // 2. Content-aware 3-way merge of files & trees via `git merge-tree --write-tree`
+    let mut cmd = Command::new("git");
+    cmd.arg(format!("--git-dir={}", module_git_dir.display()));
+    cmd.args(["merge-tree", "--write-tree"]);
+    if base_cid.is_none() {
+        cmd.arg("--allow-unrelated-histories");
+    }
+    cmd.arg(&eff_left).arg(&eff_right);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        // Irreducible file/tree conflict inside submodule -> lift to first-class Jujutsu conflict!
+        return Ok(None);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(merged_tree_oid) = stdout.lines().next().map(str::trim) else {
+        return Ok(None);
+    };
+    if merged_tree_oid.is_empty() {
+        return Ok(None);
+    }
+
+    let merged_commit_oid = mint_git_commit_in_module(
+        &module_git_dir,
+        merged_tree_oid,
+        &[left_cid, right_cid],
+        "jj: content-aware submodule merge",
+    )?;
+    Ok(Some(merged_commit_oid))
+}
+
+async fn collect_known_submodule_names(
+    merged: &MergedTree,
+    commits: &[Commit],
+) -> BTreeMap<String, String> {
+    let mut path_to_name = BTreeMap::new();
+    let gm_path = RepoPath::from_internal_string(GITMODULES_FILE_NAME).expect("valid path");
+
+    let mut candidate_trees = vec![merged.clone()];
+    for c in commits {
+        candidate_trees.push(c.tree());
+    }
+    for tree in candidate_trees {
+        if let Ok(val) = tree.path_value(gm_path).await
+            && let Some(TreeValue::File { id, .. }) = val.as_normal()
+            && let Ok(mut reader) = tree.store().read_file(gm_path, id).await
+        {
+            let mut buf = Vec::new();
+            if reader.read_to_end(&mut buf).await.is_ok()
+                && let Ok(entries) = parse_gitmodules_bytes(&buf)
+            {
+                for entry in entries {
+                    path_to_name.entry(entry.path).or_insert(entry.name);
+                }
+            }
+        }
+    }
+    path_to_name
+}
+
+/// Resolves 3-way [`TreeValue::GitSubmodule`] conflicts in `merged` via recursive N-level
+/// content-aware tree merging while preserving irreducible or heterogeneous first-class conflicts.
+pub async fn resolve_submodule_conflicts_in_tree(
+    store: &Arc<Store>,
+    commits: &[Commit],
+    merged: MergedTree,
+) -> BackendResult<MergedTree> {
+    if !merged.has_conflict() {
+        return Ok(merged);
+    }
+    let Ok(git_backend) = get_git_backend(store) else {
+        return Ok(merged);
+    };
+    let path_to_name = collect_known_submodule_names(&merged, commits).await;
+    if path_to_name.is_empty() {
+        return Ok(merged);
+    }
+
+    let super_git_dir = git_backend.git_repo_path();
+    let guard = SubmoduleCycleGuard::default();
+    let conflicts: Vec<_> = futures::StreamExt::collect(merged.conflicts()).await;
+    let mut builder = MergedTreeBuilder::new(merged.clone());
+    let mut resolved_any = false;
+
+    for (repo_path, conflict_res) in conflicts {
+        let conflict = conflict_res?.simplify();
+        let removes: Vec<_> = conflict.removes().collect();
+        let adds: Vec<_> = conflict.adds().collect();
+        if removes.len() != 1 || adds.len() != 2 {
+            continue;
+        }
+        let (Some(TreeValue::GitSubmodule(left_id)), Some(TreeValue::GitSubmodule(right_id))) =
+            (adds[0].as_ref(), adds[1].as_ref())
+        else {
+            // Heterogeneous conflict (e.g. File <-> GitSubmodule): preserve first-class conflict!
+            continue;
+        };
+        let base_hex = match removes[0].as_ref() {
+            Some(TreeValue::GitSubmodule(b_id)) => Some(b_id.hex()),
+            None => None,
+            Some(_) => continue,
+        };
+        let Some(module_name) = path_to_name.get(repo_path.as_internal_file_string()) else {
+            continue;
+        };
+        let chain = vec![module_name.clone()];
+        if let Ok(Some(merged_hex)) = try_merge_submodule_commits_recursive(
+            super_git_dir,
+            &chain,
+            base_hex.as_deref(),
+            &left_id.hex(),
+            &right_id.hex(),
+            &guard,
+        ) {
+            builder.set_or_remove(
+                repo_path,
+                Some(TreeValue::GitSubmodule(
+                    CommitId::try_from_hex(&merged_hex).expect("valid git commit hex"),
+                )),
+            );
+            resolved_any = true;
+        }
+    }
+
+    if resolved_any {
+        builder.write_tree().await
+    } else {
+        Ok(merged)
     }
 }

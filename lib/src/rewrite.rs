@@ -52,7 +52,12 @@ use crate::revset::RevsetExpression;
 
 /// Merges `commits` and tries to resolve any conflicts recursively.
 pub async fn merge_commit_trees(repo: &dyn Repo, commits: &[Commit]) -> BackendResult<MergedTree> {
-    jj_core::commit::merge_commit_trees(repo.store(), repo.index(), commits).await
+    let merged = jj_core::commit::merge_commit_trees(repo.store(), repo.index(), commits).await?;
+    #[cfg(feature = "git")]
+    let merged =
+        crate::git_submodules::resolve_submodule_conflicts_in_tree(repo.store(), commits, merged)
+            .await?;
+    Ok(merged)
 }
 
 /// Merges `commits` without attempting to resolve file conflicts.
