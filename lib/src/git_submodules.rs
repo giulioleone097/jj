@@ -27,6 +27,7 @@ use jj_core::backend::BackendError;
 use jj_core::backend::CommitId;
 use jj_core::backend::TreeValue;
 use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
 use jj_core::object_id::ObjectId as _;
 use jj_core::repo_path::RepoPath;
 use jj_core::repo_path::RepoPathBuf;
@@ -1141,4 +1142,179 @@ pub async fn reconcile_workspace_submodules(
     }
 
     Ok(())
+}
+
+fn mint_git_commit_in_module(
+    module_git_dir: &Path,
+    tree_oid: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String, SubmoduleCoordinatorError> {
+    let mut cmd = Command::new("git");
+    cmd.arg(format!("--git-dir={}", module_git_dir.display()));
+    cmd.env("GIT_AUTHOR_NAME", "Jujutsu Submodule Coordinator");
+    cmd.env("GIT_AUTHOR_EMAIL", "jj@localhost");
+    cmd.env("GIT_COMMITTER_NAME", "Jujutsu Submodule Coordinator");
+    cmd.env("GIT_COMMITTER_EMAIL", "jj@localhost");
+    cmd.arg("commit-tree").arg(tree_oid);
+    for p in parents {
+        cmd.arg("-p").arg(p);
+    }
+    cmd.arg("-m").arg(message);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(SubmoduleCoordinatorError::GitCommand(format!(
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn snapshot_node_bottom_up(
+    super_git_dir: &Path,
+    module_chain: &[String],
+    sub_worktree: &Path,
+    expected_cid: &str,
+    guard: &SubmoduleCycleGuard,
+) -> Result<String, SubmoduleCoordinatorError> {
+    let module_key = module_chain.join("/");
+    let next_guard = guard.descend(&module_key, expected_cid)?;
+    let module_git_dir = absorbed_module_git_dir(super_git_dir, module_chain);
+    if !module_git_dir.join("HEAD").is_file() || !sub_worktree.join(".git").exists() {
+        return Ok(expected_cid.to_string());
+    }
+
+    let current_head = run_git_cmd(Some(&module_git_dir), None, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string();
+
+    // 1. Post-order recursion across child submodules at depth `k + 1 .. N`
+    let child_entries = if sub_worktree.join(GITMODULES_FILE_NAME).is_file() {
+        let raw = fs::read(sub_worktree.join(GITMODULES_FILE_NAME))?;
+        parse_gitmodules_bytes(&raw)?
+    } else {
+        read_gitmodules_in_git_commit(&module_git_dir, &current_head)?.unwrap_or_default()
+    };
+    let old_child_links = read_gitlinks_in_git_commit(&module_git_dir, &current_head)?;
+    let mut updated_child_links: Vec<(String, String)> = Vec::new();
+    let mut any_child_changed = false;
+
+    for child in &child_entries {
+        if let Some(old_child_cid) = old_child_links.get(&child.path) {
+            let mut child_chain = module_chain.to_vec();
+            child_chain.push(child.name.clone());
+            let child_wt = sub_worktree.join(&child.path);
+            let new_child_cid = snapshot_node_bottom_up(
+                super_git_dir,
+                &child_chain,
+                &child_wt,
+                old_child_cid,
+                &next_guard,
+            )?;
+            if &new_child_cid != old_child_cid {
+                any_child_changed = true;
+            }
+            updated_child_links.push((child.path.clone(), new_child_cid));
+        }
+    }
+
+    // 2. Local cleanliness check excluding child submodules (`--ignore-submodules=all`)
+    let status_out = run_git_cmd(
+        Some(&module_git_dir),
+        Some(sub_worktree),
+        &["status", "--porcelain", "--ignore-submodules=all", "-uall"],
+    )?;
+    let local_dirty = !status_out.trim().is_empty();
+    let (_, _, should_mint) = merkle_spine_step_kernel(0, local_dirty, any_child_changed, 1);
+
+    if !should_mint {
+        // Frame isolation: clean sibling subtrees never receive phantom commits.
+        return Ok(current_head);
+    }
+
+    if local_dirty {
+        run_git_cmd(Some(&module_git_dir), Some(sub_worktree), &["add", "-A"])?;
+    }
+    for (child_rel_path, child_cid) in &updated_child_links {
+        let cacheinfo = format!("160000,{child_cid},{child_rel_path}");
+        run_git_cmd(
+            Some(&module_git_dir),
+            Some(sub_worktree),
+            &["update-index", "--cacheinfo", &cacheinfo],
+        )?;
+    }
+
+    let new_tree_oid = run_git_cmd(Some(&module_git_dir), Some(sub_worktree), &["write-tree"])?
+        .trim()
+        .to_string();
+    let head_tree_oid = run_git_cmd(
+        Some(&module_git_dir),
+        None,
+        &["rev-parse", &format!("{current_head}^{{tree}}")],
+    )?
+    .trim()
+    .to_string();
+
+    if new_tree_oid == head_tree_oid {
+        return Ok(current_head);
+    }
+
+    let new_cid = mint_git_commit_in_module(
+        &module_git_dir,
+        &new_tree_oid,
+        &[&current_head],
+        "jj: snapshot submodule working copy",
+    )?;
+    run_git_cmd(
+        Some(&module_git_dir),
+        None,
+        &["update-ref", "--no-deref", "HEAD", &new_cid],
+    )?;
+    Ok(new_cid)
+}
+
+/// Snapshots all N levels of Git submodules bottom-up and bubbles updated
+/// [`TreeValue::GitSubmodule`] commit IDs into the superproject [`MergedTree`].
+pub async fn snapshot_working_copy_submodules(
+    store: &Arc<Store>,
+    workspace_root: &Path,
+    current_tree: &MergedTree,
+) -> Result<(MergedTree, bool), SubmoduleCoordinatorError> {
+    let Ok(git_backend) = get_git_backend(store) else {
+        return Ok((current_tree.clone(), false));
+    };
+    let top_subs = read_top_level_submodules_from_tree(current_tree).await?;
+    if top_subs.is_empty() {
+        return Ok((current_tree.clone(), false));
+    }
+
+    let super_git_dir = git_backend.git_repo_path();
+    let guard = SubmoduleCycleGuard::default();
+    let mut builder = MergedTreeBuilder::new(current_tree.clone());
+    let mut any_top_changed = false;
+
+    for (entry, old_cid) in top_subs {
+        let chain = vec![entry.name.clone()];
+        let sub_wt = workspace_root.join(&entry.path);
+        let new_cid = snapshot_node_bottom_up(super_git_dir, &chain, &sub_wt, &old_cid, &guard)?;
+        if new_cid != old_cid {
+            let repo_path =
+                RepoPathBuf::from_internal_string(entry.path).expect("validated submodule path");
+            builder.set_or_remove(
+                repo_path,
+                Some(TreeValue::GitSubmodule(
+                    CommitId::try_from_hex(&new_cid).expect("valid git commit hex"),
+                )),
+            );
+            any_top_changed = true;
+        }
+    }
+
+    if any_top_changed {
+        let next_tree = builder.write_tree().await?;
+        Ok((next_tree, true))
+    } else {
+        Ok((current_tree.clone(), false))
+    }
 }
