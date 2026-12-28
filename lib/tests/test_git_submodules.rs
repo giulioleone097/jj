@@ -312,3 +312,84 @@ fn test_phase1_five_level_recursive_materialization_and_revision_switch() -> Tes
 
     Ok(())
 }
+
+#[test]
+fn test_phase2_bottom_up_lazy_merkle_snapshot_across_four_levels() -> TestResult {
+    let (tmp, origins, initial_commits) = create_n_level_git_hierarchy(4);
+    let settings = testutils::user_settings();
+
+    let wc_dir = tmp.path().join("wc_phase2");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            origins[0].to_str().unwrap(),
+            wc_dir.to_str().unwrap(),
+        ],
+    );
+    let (mut ws, repo) = Workspace::init_external_git(
+        &settings,
+        &wc_dir,
+        jj_core::ref_name::WorkspaceName::DEFAULT,
+        &wc_dir.join(".git"),
+    )
+    .block_on()?;
+    let mut tx = repo.start_transaction();
+    jj_lib::git::import_refs(
+        tx.repo_mut(),
+        &jj_lib::git::GitImportOptions {
+            abandon_unreachable_commits: false,
+            record_synthetic_predecessors: false,
+            remote_auto_track_bookmarks: std::collections::HashMap::new(),
+        },
+    )
+    .block_on()?;
+    let repo = tx.commit("import").block_on()?;
+
+    let base_commit = repo
+        .store()
+        .get_commit(&jj_core::backend::CommitId::try_from_hex(&initial_commits[0]).unwrap())?;
+    ws.check_out(repo.op_id().clone(), None, &base_commit)
+        .block_on()?;
+
+    // Modify ONLY a file at depth 4 (`sub_L1 -> sub_L2 -> sub_L3 -> sub_L4`)
+    let deep_file =
+        wc_dir.join("nested/sub_L1/nested/sub_L2/nested/sub_L3/nested/sub_L4/file_L4.txt");
+    fs::write(&deep_file, "edited-deep-at-L4\n")?;
+
+    let (updated_tree, changed) = jj_lib::git_submodules::snapshot_working_copy_submodules(
+        repo.store(),
+        ws.workspace_root(),
+        &base_commit.tree(),
+    )
+    .block_on()?;
+    assert!(changed, "deep L4 edit must bubble up to superproject tree");
+
+    // Frame Isolation check: sibling_sub was clean, so its CommitId MUST be strictly unchanged!
+    let sib_path = jj_core::repo_path::RepoPath::from_internal_string("sibling_sub").unwrap();
+    assert_eq!(
+        updated_tree.path_value(sib_path).block_on()?,
+        base_commit.tree().path_value(sib_path).block_on()?,
+        "clean sibling submodule must have zero phantom commits"
+    );
+
+    // Spine Completeness check: top-level `nested/sub_L1` CommitId MUST have advanced!
+    let l1_path = jj_core::repo_path::RepoPath::from_internal_string("nested/sub_L1").unwrap();
+    assert_ne!(
+        updated_tree.path_value(l1_path).block_on()?,
+        base_commit.tree().path_value(l1_path).block_on()?,
+        "ancestor spine gitlink must advance"
+    );
+
+    // Immediate re-snapshot without edits MUST be strictly idempotent (`changed == false`)!
+    let (tree_pass2, changed_pass2) = jj_lib::git_submodules::snapshot_working_copy_submodules(
+        repo.store(),
+        ws.workspace_root(),
+        &updated_tree,
+    )
+    .block_on()?;
+    assert!(!changed_pass2);
+    assert_eq!(tree_pass2.tree_ids(), updated_tree.tree_ids());
+
+    Ok(())
+}
