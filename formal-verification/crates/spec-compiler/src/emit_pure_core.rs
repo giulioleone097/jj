@@ -1,0 +1,490 @@
+use crate::spec_ir::SpecIr;
+
+pub fn render_pure_core(spec: &SpecIr) -> String {
+    let lir = &spec.lir;
+    let lir_kernels_part1 = [
+        lir.lower_kernel_to_rust("is_reserved_segment_bytes").expect("LIR lower is_reserved_segment_bytes"),
+        lir.lower_adt_to_rust("PathBytesCheck").expect("LIR lower PathBytesCheck"),
+        lir.lower_kernel_to_rust("classify_relative_path_bytes").expect("LIR lower classify_relative_path_bytes"),
+        lir.lower_kernel_to_rust("paths_overlap_bytes").expect("LIR lower paths_overlap_bytes"),
+        lir.lower_kernel_to_rust("can_descend_fingerprint_spine").expect("LIR lower can_descend_fingerprint_spine"),
+        lir.lower_kernel_to_rust("merkle_spine_step_kernel").expect("LIR lower merkle_spine_step_kernel"),
+    ]
+    .join("\n");
+    let lir_kernels_part2 = [
+        lir.lower_adt_to_rust("AlgebraicEntryToken").expect("LIR lower AlgebraicEntryToken"),
+        lir.lower_adt_to_rust("AlgebraicMerge3").expect("LIR lower AlgebraicMerge3"),
+        lir.lower_kernel_to_rust("evaluate_three_way_merge").expect("LIR lower evaluate_three_way_merge"),
+    ]
+    .join("\n");
+    format!(
+        r#"/// Maximum allowed N-level submodule recursion depth generated from `{spec_id}` v{version}.
+pub const MAX_SUBMODULE_RECURSION_DEPTH: usize = {max_depth};
+
+/// Canonical `.gitmodules` file name at each repository root.
+pub const GITMODULES_FILE_NAME: &str = "{gitmodules_file}";
+
+/// Canonical absorbed Git modules directory name inside a Git repository dir.
+pub const ABSORBED_MODULES_DIR_NAME: &str = "{modules_dir}";
+
+/// Deterministic validation and algebraic errors for N-level Git submodules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubmoduleSpecError {{
+    /// Submodule subsection name in `.gitmodules` was empty.
+    EmptySubmoduleName,
+    /// Two `[submodule "<name>"]` sections declared the same logical name.
+    DuplicateSubmoduleName(String),
+    /// Submodule declaration omitted the required `path` key.
+    MissingSubmodulePath(String),
+    /// Submodule declaration omitted the required `url` key.
+    MissingSubmoduleUrl(String),
+    /// Submodule `path` was empty, absolute, or contained invalid characters.
+    InvalidRelativePath(String),
+    /// Submodule `path` contained a reserved or traversal segment (`.`, `..`, `.git`, `.jj`).
+    ReservedPathSegment {{
+        /// Raw path string rejected by validation.
+        path: String,
+        /// Offending segment component.
+        segment: String,
+    }},
+    /// Two sibling submodules claimed identical or prefix-nested working-copy paths.
+    OverlappingSubmodulePaths {{
+        /// First normalized relative path.
+        first: String,
+        /// Second normalized relative path.
+        second: String,
+    }},
+    /// Recursive submodule traversal detected a cycle in the `(module, commit)` spine.
+    CycleDetected {{
+        /// Canonical module identifier or URL.
+        module_key: String,
+        /// Git commit hex ID forming the cycle.
+        commit_id: String,
+    }},
+    /// Recursive submodule traversal exceeded [`MAX_SUBMODULE_RECURSION_DEPTH`].
+    RecursionLimitExceeded {{
+        /// Attempted recursion depth.
+        depth: usize,
+        /// Configured recursion ceiling.
+        limit: usize,
+    }},
+}}
+
+impl std::fmt::Display for SubmoduleSpecError {{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{
+        match self {{
+            Self::EmptySubmoduleName => write!(f, "Submodule name in .gitmodules cannot be empty"),
+            Self::DuplicateSubmoduleName(name) => {{
+                write!(f, "Duplicate submodule name in .gitmodules: '{{name}}'")
+            }}
+            Self::MissingSubmodulePath(name) => {{
+                write!(f, "Submodule '{{name}}' is missing required 'path' entry")
+            }}
+            Self::MissingSubmoduleUrl(name) => {{
+                write!(f, "Submodule '{{name}}' is missing required 'url' entry")
+            }}
+            Self::InvalidRelativePath(path) => {{
+                write!(f, "Invalid relative submodule path: '{{path}}'")
+            }}
+            Self::ReservedPathSegment {{ path, segment }} => {{
+                write!(
+                    f,
+                    "Submodule path '{{path}}' contains reserved segment '{{segment}}'"
+                )
+            }}
+            Self::OverlappingSubmodulePaths {{ first, second }} => {{
+                write!(
+                    f,
+                    "Overlapping submodule paths '{{first}}' and '{{second}}'"
+                )
+            }}
+            Self::CycleDetected {{
+                module_key,
+                commit_id,
+            }} => {{
+                write!(
+                    f,
+                    "Submodule recursion cycle detected for '{{module_key}}' at commit {{commit_id}}"
+                )
+            }}
+            Self::RecursionLimitExceeded {{ depth, limit }} => {{
+                write!(
+                    f,
+                    "Submodule recursion depth {{depth}} exceeds limit {{limit}}"
+                )
+            }}
+        }}
+    }}
+}}
+
+impl std::error::Error for SubmoduleSpecError {{}}
+
+{lir_kernels_part1}
+/// Validated declaration of a single Git submodule parsed from `.gitmodules`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleConfigEntry {{
+    /// Logical submodule name from `[submodule "<name>"]` (used under `.git/modules/<name>`).
+    pub name: String,
+    /// Validated relative POSIX path within the containing repository's tree.
+    pub path: String,
+    /// Raw or relative remote URL configured in `.gitmodules`.
+    pub url: String,
+    /// Optional tracked branch configured in `.gitmodules`.
+    pub branch: Option<String>,
+}}
+
+/// Returns `true` if `segment` is empty or matches a reserved VCS/traversal component.
+pub fn is_reserved_path_segment(segment: &str) -> bool {{
+    is_reserved_segment_bytes(segment.as_bytes())
+}}
+
+/// Validates a relative POSIX submodule path or logical module name path against traversal.
+pub fn validate_relative_submodule_path(raw: &str) -> Result<String, SubmoduleSpecError> {{
+    match classify_relative_path_bytes(raw.as_bytes()) {{
+        PathBytesCheck::Valid => Ok(raw.to_string()),
+        PathBytesCheck::InvalidSyntax => Err(SubmoduleSpecError::InvalidRelativePath(raw.to_string())),
+        PathBytesCheck::ReservedSegment(start, end) => Err(SubmoduleSpecError::ReservedPathSegment {{
+            path: raw.to_string(),
+            segment: raw[start..end].to_string(),
+        }}),
+    }}
+}}
+
+/// Returns `true` if two normalized relative POSIX paths are equal or one is an ancestor directory of the other.
+pub fn paths_overlap(a: &str, b: &str) -> bool {{
+    paths_overlap_bytes(a.as_bytes(), b.as_bytes())
+}}
+
+/// Validates a list of parsed [`SubmoduleConfigEntry`] items and sorts them deterministically by `path`.
+pub fn validate_submodule_entries(
+    entries: Vec<SubmoduleConfigEntry>,
+) -> Result<Vec<SubmoduleConfigEntry>, SubmoduleSpecError> {{
+    let mut validated: Vec<SubmoduleConfigEntry> = Vec::with_capacity(entries.len());
+    for mut entry in entries {{
+        let trimmed_name = entry.name.trim();
+        if trimmed_name.is_empty() {{
+            return Err(SubmoduleSpecError::EmptySubmoduleName);
+        }}
+        drop(validate_relative_submodule_path(trimmed_name)?);
+        entry.name = trimmed_name.to_string();
+        entry.path = validate_relative_submodule_path(entry.path.trim())?;
+        let trimmed_url = entry.url.trim();
+        if trimmed_url.is_empty() {{
+            return Err(SubmoduleSpecError::MissingSubmoduleUrl(entry.name));
+        }}
+        entry.url = trimmed_url.to_string();
+        for prev in &validated {{
+            if prev.name == entry.name {{
+                return Err(SubmoduleSpecError::DuplicateSubmoduleName(entry.name));
+            }}
+            if paths_overlap(&prev.path, &entry.path) {{
+                return Err(SubmoduleSpecError::OverlappingSubmodulePaths {{
+                    first: prev.path.clone(),
+                    second: entry.path,
+                }});
+            }}
+        }}
+        validated.push(entry);
+    }}
+    validated.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(validated)
+}}
+
+#[derive(Default)]
+struct RawSubmoduleDraft {{
+    name: String,
+    path: Option<String>,
+    url: Option<String>,
+    branch: Option<String>,
+}}
+
+/// Parses a `.gitmodules` blob into validated, deterministically ordered [`SubmoduleConfigEntry`] items.
+pub fn parse_gitmodules_bytes(bytes: &[u8]) -> Result<Vec<SubmoduleConfigEntry>, SubmoduleSpecError> {{
+    let text = match std::str::from_utf8(bytes) {{
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }};
+    let mut drafts: Vec<RawSubmoduleDraft> = Vec::new();
+    let mut active_idx: Option<usize> = None;
+
+    for raw_line in text.lines() {{
+        let line = strip_unquoted_comment(raw_line).trim();
+        if line.is_empty() {{
+            continue;
+        }}
+        if line.starts_with('[') && line.ends_with(']') {{
+            active_idx = None;
+            let header = line[1..line.len() - 1].trim();
+            if let Some(sub_name) = parse_submodule_section_header(header)? {{
+                drafts.push(RawSubmoduleDraft {{
+                    name: sub_name,
+                    path: None,
+                    url: None,
+                    branch: None,
+                }});
+                active_idx = Some(drafts.len() - 1);
+            }}
+            continue;
+        }}
+        if let (Some(idx), Some((raw_key, raw_val))) = (active_idx, line.split_once('=')) {{
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = unquote_git_config_value(raw_val.trim());
+            let draft = &mut drafts[idx];
+            match key.as_str() {{
+                "path" => draft.path = Some(val),
+                "url" => draft.url = Some(val),
+                "branch" if !val.is_empty() => {{
+                    draft.branch = Some(val);
+                }}
+                _ => {{}}
+            }}
+        }}
+    }}
+
+    let mut entries = Vec::with_capacity(drafts.len());
+    for RawSubmoduleDraft {{
+        name,
+        path,
+        url,
+        branch,
+    }} in drafts
+    {{
+        let Some(path) = path else {{
+            return Err(SubmoduleSpecError::MissingSubmodulePath(name));
+        }};
+        let Some(url) = url else {{
+            return Err(SubmoduleSpecError::MissingSubmoduleUrl(name));
+        }};
+        entries.push(SubmoduleConfigEntry {{
+            name,
+            path,
+            url,
+            branch,
+        }});
+    }}
+    validate_submodule_entries(entries)
+}}
+
+fn strip_unquoted_comment(line: &str) -> &str {{
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {{
+        if escaped {{
+            escaped = false;
+            continue;
+        }}
+        if ch == '\\' && in_quotes {{
+            escaped = true;
+            continue;
+        }}
+        if ch == '"' {{
+            in_quotes = !in_quotes;
+            continue;
+        }}
+        if !in_quotes && (ch == '#' || ch == ';') {{
+            return &line[..idx];
+        }}
+    }}
+    line
+}}
+
+fn parse_submodule_section_header(header: &str) -> Result<Option<String>, SubmoduleSpecError> {{
+    let Some(quote_start) = header.find('"') else {{
+        return Ok(None);
+    }};
+    let section_kind = header[..quote_start].trim();
+    if !section_kind.eq_ignore_ascii_case("submodule") {{
+        return Ok(None);
+    }}
+    let after_open = &header[quote_start + 1..];
+    if !after_open.ends_with('"') {{
+        return Err(SubmoduleSpecError::EmptySubmoduleName);
+    }}
+    let inner = &after_open[..after_open.len() - 1];
+    let unescaped = unescape_git_string(inner);
+    if unescaped.trim().is_empty() {{
+        return Err(SubmoduleSpecError::EmptySubmoduleName);
+    }}
+    Ok(Some(unescaped))
+}}
+
+fn unquote_git_config_value(val: &str) -> String {{
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {{
+        unescape_git_string(&val[1..val.len() - 1])
+    }} else {{
+        unescape_git_string(val)
+    }}
+}}
+
+fn unescape_git_string(s: &str) -> String {{
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {{
+        if c == '\\' {{
+            match chars.next() {{
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => {{}}
+            }}
+        }} else {{
+            out.push(c);
+        }}
+    }}
+    out
+}}
+
+/// Resolves a potentially relative `.gitmodules` URL (`./foo` or `../foo`) against the parent repo URL.
+pub fn resolve_submodule_url(parent_url: &str, child_url: &str) -> String {{
+    if !(child_url.starts_with("./") || child_url.starts_with("../")) {{
+        return child_url.to_string();
+    }}
+    let mut base = parent_url.trim_end_matches('/').to_string();
+    let mut rel = child_url;
+    while !rel.is_empty() {{
+        if let Some(rest) = rel.strip_prefix("./") {{
+            rel = rest;
+        }} else if let Some(rest) = rel.strip_prefix("../") {{
+            rel = rest;
+            if let Some(pos) = base.rfind(['/', ':']) {{
+                base.truncate(pos);
+            }}
+        }} else {{
+            break;
+        }}
+    }}
+    if base.is_empty() {{
+        rel.to_string()
+    }} else {{
+        format!("{{base}}/{{rel}}")
+    }}
+}}
+
+/// Constructive cycle and recursion-depth guard across an N-level submodule spine (Theorem T1b).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleCycleGuard {{
+    spine: Vec<(String, String)>,
+    limit: usize,
+}}
+
+impl Default for SubmoduleCycleGuard {{
+    fn default() -> Self {{
+        Self::new(MAX_SUBMODULE_RECURSION_DEPTH)
+    }}
+}}
+
+impl SubmoduleCycleGuard {{
+    /// Creates an empty root cycle guard with the given depth ceiling.
+    pub fn new(limit: usize) -> Self {{
+        Self {{
+            spine: Vec::new(),
+            limit,
+        }}
+    }}
+
+    /// Current nesting depth (`0` at superproject root).
+    pub fn depth(&self) -> usize {{
+        self.spine.len()
+    }}
+
+    /// Attempts to descend into `(module_key, commit_id)`, rejecting cycles and depth overflows.
+    pub fn descend(&self, module_key: &str, commit_id: &str) -> Result<Self, SubmoduleSpecError> {{
+        let next_depth = self.spine.len() + 1;
+        if next_depth > self.limit {{
+            return Err(SubmoduleSpecError::RecursionLimitExceeded {{
+                depth: next_depth,
+                limit: self.limit,
+            }});
+        }}
+        if self
+            .spine
+            .iter()
+            .any(|(m, c)| m == module_key && c == commit_id)
+        {{
+            return Err(SubmoduleSpecError::CycleDetected {{
+                module_key: module_key.to_string(),
+                commit_id: commit_id.to_string(),
+            }});
+        }}
+        let mut next_spine = self.spine.clone();
+        next_spine.push((module_key.to_string(), commit_id.to_string()));
+        Ok(Self {{
+            spine: next_spine,
+            limit: self.limit,
+        }})
+    }}
+}}
+
+/// Pure N-ary Merkle node state used to plan and verify lazy bottom-up snapshotting (Theorem T2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleMerkleNode {{
+    /// Logical submodule name.
+    pub name: String,
+    /// Relative path inside parent repository.
+    pub rel_path: String,
+    /// Current recorded gitlink commit ID hex.
+    pub commit_id: String,
+    /// Whether files directly inside this submodule working tree are modified.
+    pub local_dirty: bool,
+    /// Nested child submodules at depth `k + 1`.
+    pub children: Vec<Self>,
+}}
+
+impl SubmoduleMerkleNode {{
+    /// Returns `true` iff this node or any descendant at arbitrary depth `N` is dirty.
+    pub fn has_dirty_descendant(&self) -> bool {{
+        self.local_dirty || self.children.iter().any(Self::has_dirty_descendant)
+    }}
+}}
+
+/// Evaluates lazy bottom-up Merkle snapshotting across an N-level [`SubmoduleMerkleNode`] tree.
+pub fn evaluate_merkle_spine<F>(
+    node: &SubmoduleMerkleNode,
+    mint_commit: &mut F,
+) -> (SubmoduleMerkleNode, bool)
+where
+    F: FnMut(&str, &str, &[(String, String)]) -> String,
+{{
+    let mut updated_children = Vec::with_capacity(node.children.len());
+    let mut any_child_changed = false;
+    for child in &node.children {{
+        let (child_next, child_changed) = evaluate_merkle_spine(child, mint_commit);
+        if child_changed {{
+            any_child_changed = true;
+        }}
+        updated_children.push(child_next);
+    }}
+    let (_, next_dirty, changed) = merkle_spine_step_kernel(0, node.local_dirty, any_child_changed, 1);
+    let next_commit_id = if changed {{
+        let child_links: Vec<(String, String)> = updated_children
+            .iter()
+            .map(|c| (c.rel_path.clone(), c.commit_id.clone()))
+            .collect();
+        mint_commit(&node.name, &node.commit_id, &child_links)
+    }} else {{
+        node.commit_id.clone()
+    }};
+    (
+        SubmoduleMerkleNode {{
+            name: node.name.clone(),
+            rel_path: node.rel_path.clone(),
+            commit_id: next_commit_id,
+            local_dirty: next_dirty,
+            children: updated_children,
+        }},
+        changed,
+    )
+}}
+
+{lir_kernels_part2}"#,
+        spec_id = spec.spec_id,
+        version = spec.version,
+        max_depth = spec.max_recursion_depth,
+        gitmodules_file = spec.gitmodules_filename,
+        modules_dir = spec.absorbed_modules_dir,
+        lir_kernels_part1 = lir_kernels_part1,
+        lir_kernels_part2 = lir_kernels_part2,
+    )
+}

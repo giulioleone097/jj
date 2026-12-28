@@ -1,0 +1,90 @@
+{
+  "spec_id": "jj.git_submodules.n_level.v1",
+  "version": "1.0.0",
+  "target_repository": "jj-vcs/jj",
+  "target_msrv": "1.97.1",
+  "edition": "2024",
+  "constants": {
+    "max_recursion_depth": 64,
+    "gitmodules_filename": ".gitmodules",
+    "absorbed_modules_dir": "modules",
+    "git_commit_mode": "160000",
+    "reserved_segments": ["", ".", "..", ".git", ".jj"]
+  },
+  "invariants": [
+    {
+      "id": "T1_DAG_AND_PATH_SAFETY",
+      "quantification": "forall N in Nat",
+      "statement": "Every accepted submodule path is non-empty, relative, free of reserved/escape segments (., .., .git, .jj), pairwise prefix-disjoint among siblings, and recursive submodule graph traversal rejects every direct or indirect cycle (module_key, commit_id) and terminates constructively."
+    },
+    {
+      "id": "T2_BOTTOM_UP_MERKLE_SPINE_FRAME",
+      "quantification": "forall N in Nat",
+      "statement": "Post-order bottom-up snapshotting over an N-ary submodule forest mutates CommitId if and only if the node has a dirty local working tree or a dirty descendant; every clean subtree preserves exact structural and CommitId identity (zero phantom commits), and immediate re-snapshotting is strictly idempotent."
+    },
+    {
+      "id": "T3_RECURSIVE_THREE_WAY_MERGE",
+      "quantification": "forall N in Nat",
+      "statement": "Recursive 3-way merge over N-level TreeValue::GitSubmodule satisfies idempotence, left/right base-identity, commutativity up to conflict-side permutation, content-aware inner tree auto-merge for disjoint nested changes, and zero-data-loss first-class Merge<Option<TreeValue>> conflict lifting for divergent or heterogeneous collisions."
+    },
+    {
+      "id": "T4_OP_RESTORE_EXACT_INVERSE",
+      "quantification": "forall N in Nat, forall M in Nat",
+      "statement": "Restoring superproject View to any historical operation op_k deterministically reconciles all N levels of materialized submodules (top-down materialization + bottom-up pruning of removed submodules) to exact observational equality with op_k's tree projection."
+    }
+  ],
+  "error_taxonomy": [
+    "EmptySubmoduleName",
+    "DuplicateSubmoduleName",
+    "MissingSubmodulePath",
+    "MissingSubmoduleUrl",
+    "InvalidRelativePath",
+    "ReservedPathSegment",
+    "OverlappingSubmodulePaths",
+    "CycleDetected",
+    "RecursionLimitExceeded"
+  ],
+  "stacked_slices": [
+    {
+      "slice": 1,
+      "branch": "pr1-submodules-phase1-readonly",
+      "title": "submodules: add N-level readonly Git submodule storage, fetch, and checkout",
+      "ports": [
+        "lib/src/git_submodules.rs",
+        "lib/src/lib.rs",
+        "lib/src/submodule_store.rs",
+        "lib/src/default_submodule_store.rs",
+        "lib/src/workspace.rs",
+        "local-working-copy/src/local_working_copy.rs",
+        "cli/src/commands/git/clone.rs",
+        "cli/src/commands/git/fetch.rs",
+        "cli/tests/test_working_copy.rs",
+        "lib/tests/runner.rs",
+        "lib/tests/test_git_submodules.rs"
+      ]
+    },
+    {
+      "slice": 2,
+      "branch": "pr2-submodules-phase2-snapshot",
+      "title": "submodules: add lazy bottom-up N-level Merkle working-copy snapshotting",
+      "ports": [
+        "lib/src/git_submodules.rs",
+        "frontend/src/runner.rs",
+        "lib/tests/test_git_submodules.rs",
+        "cli/tests/runner.rs",
+        "cli/tests/test_git_submodules_cli.rs"
+      ]
+    },
+    {
+      "slice": 3,
+      "branch": "pr3-submodules-phase3-merge-oprestore",
+      "title": "submodules: add recursive N-level 3-way merge, conflicts, and op restore",
+      "ports": [
+        "lib/src/git_submodules.rs",
+        "lib/src/rewrite.rs",
+        "lib/tests/test_git_submodules.rs",
+        "cli/tests/test_git_submodules_cli.rs"
+      ]
+    }
+  ]
+}

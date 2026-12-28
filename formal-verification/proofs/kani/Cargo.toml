@@ -1,0 +1,8 @@
+[package]
+name = "jj-submodule-kani"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "kani_harnesses"
+path = "kani_harnesses.rs"
